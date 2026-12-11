@@ -24,11 +24,13 @@ export const PROMPTS = [
 1. get_layout_context(nodeId) BEFORE creating or moving anything near existing content
 2. Prefer structure over coordinates: build_from_spec for new sections, auto_layout for messy
    groups, place_node (absolute→local + snap) over manual x/y, align_nodes/distribute_nodes
-3. set_text for text edits; update_nodes for fills/strokes/radius/size/visibility in bulk;
+3. Rebuilding an existing web page/component in Figma? code_to_figma(url|html|htmlFile, width) does it
+   in one call and reports how faithful the result is (verify)
+4. set_text for text edits; update_nodes for fills/strokes/radius/size/visibility in bulk;
    delete_nodes / duplicate_nodes / create_component / create_instance / set_instance_properties
-4. execute_code for everything else (helpers: snap, round2, boundsOf, loadFonts, layoutInfo;
+5. execute_code for everything else (helpers: snap, round2, boundsOf, loadFonts, layoutInfo;
    rollback:true undoes nodes created before a throw)
-5. After every write batch: validate_layout and FIX the findings; capture_review to confirm`,
+6. After every write batch: validate_layout and FIX the findings; capture_review to confirm`,
   },
   {
     name: "visual_review_strategy",
@@ -56,6 +58,10 @@ export const PROMPTS = [
 4. Adapt the output to the project's components and tokens (never ship generated absolute layouts as-is)
 5. visual_diff(nodeId, url: your dev server page, selector, outputDir) — read diff.png, fix,
    re-run into a new directory until the mismatch is low and every red area is explained
-   (fonts, anti-aliasing, real data)`,
+   (fonts, anti-aliasing, real data)
+
+The other direction (code → design): code_to_figma(url of the running page or component, width: 1440/390)
+rebuilds it as editable Figma frames (auto-layout where exact, real fonts/images/SVGs, tokens bound) and
+returns its own mismatch against the source render.`,
   },
 ];

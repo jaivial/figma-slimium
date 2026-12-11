@@ -10,7 +10,7 @@ It replaces three pieces with one:
 | the plugin injected into the page + the WebSocket leader on `:1996` | nothing: the plugin code runs in the page with an in-memory `figma.ui`, called over DevTools |
 | `figma-cu` — browser tools over the Figma browser | `browser_screenshot`, `browser_eval`, `slim_cli` |
 
-…and adds 18 tools, most of them for **design → code** (below).
+…and adds 19 tools: **design → code** (FigmaToCode, tokens, assets, visual diff) and **code → design** (`code_to_figma`).
 
 ```
 agent ── MCP stdio ──▶ figma-slimium ──▶ slimium --session figma-fork mcp ──CDP──▶ Figma browser
@@ -44,6 +44,7 @@ New:
 | `export_tokens` | variables (all collections and modes, aliases kept) + paint/text styles → CSS custom properties, Tailwind v4 `@theme`, W3C DTCG JSON |
 | `export_assets` | image fills (original bytes) and vector icons (SVG) of a subtree to files, with a node → file manifest |
 | `visual_diff` | design node vs. implementation (URL, HTML or file) rendered in the same browser: mismatch %, `diff.png` |
+| `code_to_figma` | **code → design**: renders a URL / HTML / file at a viewport width and rebuilds it as editable Figma frames — auto-layout where it reproduces the layout exactly, real fonts (web-font names resolved, generic fallbacks), mixed-style text, image fills with the real bytes, SVGs as vectors, gradients, borders, radii, shadows; binds matching colors/text styles to the file's tokens; verifies itself against the source render |
 | `update_nodes`, `delete_nodes`, `duplicate_nodes` | common edits without JS (fills, strokes, radius, size, sizing, visibility, names) |
 | `create_component`, `create_instance`, `set_instance_properties` | components and variants |
 | `get_screenshot inline:true` | the export as an image block a vision model can see |
@@ -51,6 +52,14 @@ New:
 
 Prompts: `read_design_strategy`, `write_design_strategy`, `visual_review_strategy`, `design_to_code_strategy`.
 Full reference: [docs/TOOLS.md](docs/TOOLS.md).
+
+### Code → design in short
+
+`code_to_figma(url: "http://localhost:5173/pricing", width: 1440)` and again with `width: 390` → two editable frames,
+each with its mismatch against the browser render. Measured: a pricing page 1.86 % (desktop) / 4.7 % (mobile);
+python.org (354 nodes, cross-origin images, web fonts) 9.5 % in 9 s. Not captured: content inside iframes or shadow
+DOM, icon fonts drawn in `::before/::after`, CSS transforms; fonts Figma lacks fall back to a family of the same
+kind (sans/serif/mono) and are reported in `fontsSubstituted`.
 
 ### Design → code in short
 

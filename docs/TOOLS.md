@@ -331,6 +331,29 @@ Compare a design node with its implementation: exports the node from Figma, rend
 | `threshold` |  | Per-channel tolerance 0-255 (default 32) |
 | `reset` |  | For html: prepend box-sizing:border-box and margin:0 (default true) |
 
+## code_to_figma (new)
+
+Rebuild a rendered web page or component in Figma (code → design). Renders the source — a URL such as your dev server, an HTML string, or a local .html file — in the same browser at the given viewport width, reads the DOM with the browser's computed styles, and creates real Figma nodes: frames with solid/gradient/image fills, borders, per-corner radius, shadows, opacity and clipping; flex containers as auto-layout where the browser's positions match Figma's model (else exact absolute positions); rich text with the real font when Figma has it (else Inter, reported), weight, italic, size, line height, letter spacing, alignment and mixed styles; <img>/background images as image fills with their real bytes; inline and .svg images as vector nodes. Colors and text styles that match the file's variables/text styles are bound to them (useTokens). With verify (default) the new frame is exported and diffed against the source render: the mismatch tells how faithful the result is. Selects and zooms to the new frame.
+
+| argument | | description |
+| --- | --- | --- |
+| `file` |  | Optional target Figma file: tab id (from list_files, e.g. '3A9F01C2') or file name / unique part of it. Default: the file chosen with select_file, else the only open file. |
+| `url` |  | Source URL (http(s):// or file://) |
+| `html` |  | Or: an HTML document/fragment |
+| `htmlFile` |  | Or: a local .html file |
+| `selector` |  | CSS selector of the element to rebuild (default: the whole page body) |
+| `width` |  | Viewport width in px (default 1440; e.g. 390 for mobile) |
+| `height` |  | Viewport height in px (default 900) |
+| `name` |  | Name of the new root frame (default: the page title or element) |
+| `parentId` |  | Optional parent node in Figma; default: the current page, to the right of existing content |
+| `position` |  | Optional position (page coordinates, or parent-local with parentId) |
+| `autoLayout` |  | 'auto' (default): flex → auto-layout when it reproduces the layout exactly; 'off': absolute positions only (auto, off) |
+| `useTokens` |  | Bind matching colors to local color variables and texts to text styles (default true) |
+| `maxNodes` |  | Cap on DOM elements read (default 1500) |
+| `waitMs` |  | Extra settle time after load for fonts/animations (default 1000) |
+| `verify` |  | Diff the new frame against the source render (default true) |
+| `outputDir` |  | Optional relative directory for source.png / figma.png / diff.png of the verification (must not exist) |
+
 ## set_text
 
 Set the text and typography of an existing TEXT node: characters, fontSize, fontName, textAlignHorizontal, textAutoResize. Loads every font the node currently uses (plus the fontName override) before writing, and applies font/style before characters. Safer than execute_code for text edits.

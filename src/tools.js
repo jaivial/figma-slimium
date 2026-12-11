@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve, relative, isAbsolute, extname } from "node:path";
 import { tmpdir, homedir } from "node:os";
+import { capturePage } from "./capture.js";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 const S = (description, extra = {}) => ({ type: "string", description, ...extra });
@@ -458,7 +459,7 @@ export const TOOLS = [
       let url = a.url, tmp = null;
       if (!url) {
         let html = a.html;
-        if (!html && a.htmlFile) html = readFileSync(resolve(process.cwd(), a.htmlFile), "utf8");
+        if (!html && a.htmlFile) html = readFileSync(resolve(process.cwd(), a.htmlFile), "utf8").replace(/<head>/i, '<head><base href="file://' + dirname(resolve(process.cwd(), a.htmlFile)) + '/">');
         if (!html) throw new Error("pass url, html or htmlFile");
         if (!/<html|<!doctype/i.test(html) || a.reset !== false) {
           const reset = a.reset === false ? "" : "<style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0}</style>";
@@ -489,6 +490,88 @@ export const TOOLS = [
         await ctx.slim.tool("close", { id: implTab }).catch(() => {});
         if (tmp) rmSync(tmp, { recursive: true, force: true });
       }
+    },
+  },
+
+
+  // Code → design (new)
+  {
+    name: "code_to_figma",
+    description: "NEW. Rebuild a rendered web page or component in Figma (code → design). Renders the source — a URL such as your dev server, an HTML string, or a local .html file — in the same browser at the given viewport width, reads the DOM with the browser's computed styles, and creates real Figma nodes: frames with solid/gradient/image fills, borders, per-corner radius, shadows, opacity and clipping; flex containers as auto-layout where the browser's positions match Figma's model (else exact absolute positions); rich text with the real font when Figma has it (else Inter, reported), weight, italic, size, line height, letter spacing, alignment and mixed styles; <img>/background images as image fills with their real bytes; inline and .svg images as vector nodes. Colors and text styles that match the file's variables/text styles are bound to them (useTokens). With verify (default) the new frame is exported and diffed against the source render: the mismatch tells how faithful the result is. Selects and zooms to the new frame.",
+    props: {
+      file: FILE,
+      url: S("Source URL (http(s):// or file://)"), html: S("Or: an HTML document/fragment"), htmlFile: S("Or: a local .html file"),
+      selector: S("CSS selector of the element to rebuild (default: the whole page body)"),
+      width: N("Viewport width in px (default 1440; e.g. 390 for mobile)"), height: N("Viewport height in px (default 900)"),
+      name: S("Name of the new root frame (default: the page title or element)"),
+      parentId: S("Optional parent node in Figma; default: the current page, to the right of existing content"),
+      position: XY("Optional position (page coordinates, or parent-local with parentId)"),
+      autoLayout: S("'auto' (default): flex → auto-layout when it reproduces the layout exactly; 'off': absolute positions only", { enum: ["auto", "off"] }),
+      useTokens: B("Bind matching colors to local color variables and texts to text styles (default true)"),
+      maxNodes: N("Cap on DOM elements read (default 1500)"),
+      waitMs: N("Extra settle time after load for fonts/animations (default 1000)"),
+      verify: B("Diff the new frame against the source render (default true)"),
+      outputDir: S("Optional relative directory for source.png / figma.png / diff.png of the verification (must not exist)"),
+    },
+    run: async (a, ctx) => {
+      const figTab = await ctx.files.resolve(a.file);
+      const width = Math.round(a.width || 1440), height = Math.round(a.height || 900);
+      const dir = a.outputDir ? outPath(a.outputDir) : null;
+      let url = a.url, tmp = null;
+      if (!url && a.htmlFile) {
+        // open the file where it is, so its relative images, styles and fonts resolve
+        const full = resolve(process.cwd(), a.htmlFile);
+        if (!existsSync(full)) throw new Error("no such file: " + full);
+        url = "file://" + full;
+      }
+      if (!url) {
+        let html = a.html;
+        if (!html) throw new Error("pass url, html or htmlFile");
+        if (!/<html|<!doctype/i.test(html)) html = "<!doctype html><html><head><meta charset=utf-8><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0}</style></head><body>" + html + "</body></html>";
+        tmp = mkdtempSync(join(tmpdir(), "fsl-c2f-"));
+        writeFileSync(join(tmp, "source.html"), html);
+        url = "file://" + join(tmp, "source.html");
+      }
+      const opened = await ctx.slim.tool("open", { url, background: true, wait: "load" });
+      const src = opened.id || opened.tab || opened.target;
+      if (!src) throw new Error("the browser did not report the source tab");
+      let cap, sourceB64 = null;
+      const shot = async (r) => {
+        const out = await ctx.slim.tool("slim_cdp", { tab: src, method: "Page.captureScreenshot", params: { format: "png", captureBeyondViewport: true, clip: { x: r.x, y: r.y, width: Math.max(1, r.w), height: Math.max(1, r.h), scale: 1 } } });
+        const res = out.result || out;
+        return res.data;
+      };
+      try {
+        await ctx.slim.tool("slim_cdp", { tab: src, method: "Emulation.setDeviceMetricsOverride", params: { width, height, deviceScaleFactor: 1, mobile: width < 600 } });
+        await new Promise((r) => setTimeout(r, a.waitMs >= 0 ? a.waitMs : 1000));
+        // scroll through once so lazy images load, then back to the top
+        await ctx.slim.eval(src, "(async () => { const H = document.documentElement.scrollHeight; for (let y = 0; y < H; y += innerHeight) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 80)); } scrollTo(0, 0); await new Promise((r) => setTimeout(r, 400)); return H; })()", 120000);
+        cap = await ctx.slim.eval(src, "(" + capturePage.toString() + ")(" + JSON.stringify({ selector: a.selector || null, maxNodes: a.maxNodes || 1500, autoLayout: a.autoLayout || "auto" }) + ")", 180000);
+        if (!cap || cap.error) throw new Error((cap && cap.error) || "capture failed");
+        // images the page would not hand over (cross-origin): take them from the browser's own render
+        for (const [ref, img] of Object.entries(cap.images)) {
+          if (img.clip) { try { cap.images[ref] = { b64: await shot(img.clip) }; } catch (e) { cap.images[ref] = {}; } }
+        }
+        if (a.verify !== false) sourceB64 = await shot(cap.rect);
+      } finally {
+        await ctx.slim.tool("close", { id: src }).catch(() => {});
+        if (tmp) rmSync(tmp, { recursive: true, force: true });
+      }
+      const built = await ctx.files.extra(figTab, "buildFromDom", [cap.tree, cap.images, { name: a.name, parentId: a.parentId, position: a.position, useTokens: a.useTokens !== false }], 300000);
+      const out = { ...built, source: { url: a.url || (a.htmlFile ? a.htmlFile : "html"), width, title: cap.title }, captured: cap.counts };
+      if (a.verify !== false && sourceB64) {
+        try {
+          const e = await exportOne(ctx, figTab, built.rootId, "PNG", 1);
+          const d = await ctx.slim.eval(figTab, diffScript(sourceB64, e.base64, 32), 180000);
+          out.verify = { mismatch: Math.round(d.mismatch * 10000) / 100 + "%", mismatchRatio: d.mismatch, sourceSize: d.designSize, figmaSize: d.implSize };
+          if (dir) {
+            mkdirSync(dir, { recursive: true });
+            writeB64(sourceB64, join(dir, "source.png")); writeB64(e.base64, join(dir, "figma.png")); writeB64(d.diffPng, join(dir, "diff.png"));
+            out.verify.files = { source: join(dir, "source.png"), figma: join(dir, "figma.png"), diff: join(dir, "diff.png") };
+          }
+        } catch (err) { out.verify = { error: err.message }; }
+      }
+      return out;
     },
   },
 

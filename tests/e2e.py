@@ -86,6 +86,9 @@ try:
     diff = call("visual_diff", nodeId=card, htmlFile="card.html", outputDir="diff")
     if not (isinstance(diff, dict) and diff["mismatchRatio"] < 0.1):
         fails.append("visual_diff mismatch")
+    c2f = call("code_to_figma", html='<div style="display:flex;gap:16px;padding:24px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;font-family:Inter,sans-serif"><div style="width:48px;height:48px;border-radius:24px;background:linear-gradient(135deg,#2563eb,#7c3aed)"></div><div><div style="font-weight:600;font-size:16px">Ada Lovelace</div><div style="color:#6b7280;font-size:14px">First <b>programmer</b></div></div></div>', width=420, selector="body > div", outputDir="c2f")
+    if not (isinstance(c2f, dict) and c2f.get("verify", {}).get("mismatchRatio", 1) < 0.05 and c2f.get("autoLayouts", 0) >= 1):
+        fails.append("code_to_figma fidelity")
     call("get_screenshot", nodeIds=[card], inline=True)
     call("save_screenshots", items=[{"nodeId": card, "outputPath": "shots/card.png"}, {"nodeId": card, "outputPath": "shots/card.svg"}])
     call("capture_review", nodeId=card, outputPath="review-1.png")

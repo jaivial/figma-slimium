@@ -266,5 +266,206 @@ export function pageExtras(figma) {
       const defs = n.componentProperties;
       return { id: n.id, name: n.name, properties: Object.fromEntries(Object.entries(defs).map(([k, v]) => [k, v.value])) };
     },
+
+    // code_to_figma: build the captured DOM tree (src/capture.js) as Figma nodes.
+    async buildFromDom(tree, images, o) {
+      o = o || {};
+      const report = { created: 0, texts: 0, images: 0, svgs: 0, autoLayouts: 0, fontsSubstituted: {}, tokensBound: 0, stylesBound: 0, warnings: [] };
+      const rgb = (c) => { const h = c.replace("#", ""); return { r: parseInt(h.slice(0, 2), 16) / 255, g: parseInt(h.slice(2, 4), 16) / 255, b: parseInt(h.slice(4, 6), 16) / 255 }; };
+
+      // fonts: the real family/style when Figma has it, else Inter (reported)
+      const avail = new Map();
+      for (const f of await figma.listAvailableFontsAsync()) {
+        const k = f.fontName.family.toLowerCase();
+        if (!avail.has(k)) avail.set(k, { family: f.fontName.family, styles: new Set() });
+        avail.get(k).styles.add(f.fontName.style);
+      }
+      const WEIGHTS = { 100: ["Thin", "Hairline"], 200: ["ExtraLight", "Extra Light", "UltraLight"], 300: ["Light"], 400: ["Regular", "Normal", "Book", "Roman"], 500: ["Medium"], 600: ["SemiBold", "Semi Bold", "DemiBold", "Demi Bold"], 700: ["Bold"], 800: ["ExtraBold", "Extra Bold", "UltraBold", "Heavy"], 900: ["Black", "Heavy"] };
+      const loaded = new Set(), fontCache = new Map();
+      // web font files often register a family per face ("SourceSansProBold", "Flux-Regular"):
+      // read weight/italic out of the name and look the real family up ("Source Sans Pro")
+      const SUFFIX = /[-_ ]?(Thin|Hairline|ExtraLight|UltraLight|Light|Regular|Normal|Book|Roman|Medium|SemiBold|DemiBold|Bold|ExtraBold|UltraBold|Heavy|Black)?[-_ ]?(Italic|Oblique)?$/i;
+      const SUFFIX_W = { thin: 100, hairline: 100, extralight: 200, ultralight: 200, light: 300, regular: 400, normal: 400, book: 400, roman: 400, medium: 500, semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, heavy: 900, black: 900 };
+      const GENERIC_FALLBACK = { serif: ["Noto Serif", "Source Serif Pro", "Merriweather", "Lora", "Georgia"], monospace: ["Roboto Mono", "Source Code Pro", "JetBrains Mono", "IBM Plex Mono", "Fira Code"], cursive: ["Caveat", "Dancing Script"], "sans-serif": ["Inter"] };
+      const variantsOf = (family) => {
+        const out = [family];
+        const m = SUFFIX.exec(family); let base = family, w = null, it = false;
+        if (m && (m[1] || m[2]) && m.index > 0) { base = family.slice(0, m.index); w = m[1] ? SUFFIX_W[m[1].toLowerCase()] : null; it = !!m[2]; }
+        const spaced = base.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " ").trim();
+        for (const f of [base, spaced, spaced.replace(/ Pro$/, " 3")]) if (f && !out.includes(f)) out.push(f);
+        return { names: out, w, it };
+      };
+      const fontFor = async (family, weight, italic, generic) => {
+        const key = family + "|" + weight + "|" + italic + "|" + generic;
+        if (fontCache.has(key)) return fontCache.get(key);
+        const v = variantsOf(family);
+        if (v.w && weight === 400) weight = v.w;
+        if (v.it) italic = true;
+        const pick = (fam) => {
+          const e = avail.get(String(fam).toLowerCase()); if (!e) return null;
+          const w = Math.min(900, Math.max(100, Math.round(weight / 100) * 100));
+          const order = [w, w + 100, w - 100, w + 200, w - 200, 400, 700].filter((x) => x >= 100 && x <= 900);
+          for (const ww of order) for (const base of WEIGHTS[ww]) {
+            const cands = italic ? [base + " Italic", base === "Regular" ? "Italic" : null] : [base];
+            for (const st of cands) if (st && e.styles.has(st)) return { family: e.family, style: st };
+          }
+          return e.styles.has("Regular") ? { family: e.family, style: "Regular" } : { family: e.family, style: [...e.styles][0] };
+        };
+        let f = null;
+        for (const name of v.names) { f = pick(name); if (f) break; }
+        if (!f) {
+          for (const name of GENERIC_FALLBACK[generic] || GENERIC_FALLBACK["sans-serif"]) { f = pick(name); if (f) break; }
+          if (!f) f = pick("Inter") || { family: "Inter", style: "Regular" };
+          report.fontsSubstituted[family] = f.family;
+        }
+        const k = f.family + "|" + f.style;
+        if (!loaded.has(k)) { await figma.loadFontAsync(f); loaded.add(k); }
+        fontCache.set(key, f);
+        return f;
+      };
+
+      // optional: bind colors to local color variables and texts to text styles
+      const colorVars = new Map(); const textStyles = [];
+      if (o.useTokens !== false) {
+        try {
+          for (const v of await figma.variables.getLocalVariablesAsync("COLOR")) {
+            const col = await figma.variables.getVariableCollectionByIdAsync(v.variableCollectionId);
+            const val = col && v.valuesByMode[col.defaultModeId];
+            if (val && val.r !== undefined) {
+              const h = "#" + [val.r, val.g, val.b].map((x) => Math.round(x * 255).toString(16).padStart(2, "0")).join("");
+              if (!colorVars.has(h)) colorVars.set(h, v);
+            }
+          }
+          for (const s of await figma.getLocalTextStylesAsync()) textStyles.push(s);
+        } catch (e) { report.warnings.push("tokens: " + e.message); }
+      }
+      const solid = (c, a) => {
+        let p = { type: "SOLID", color: rgb(c), opacity: a === undefined ? 1 : a };
+        const v = colorVars.get(c.toLowerCase());
+        if (v) { p = figma.variables.setBoundVariableForPaint(p, "color", v); report.tokensBound++; }
+        return p;
+      };
+      const gradientPaint = (g, w, h) => {
+        // CSS: angle 0 = towards the top, clockwise; the gradient line spans |w sin| + |h cos| through the centre.
+        // Figma: gradientTransform maps node space (0..1) to gradient space, where the line runs (0,.5) → (1,.5).
+        w = w || 1; h = h || 1;
+        const th = g.angle * Math.PI / 180, dx = Math.sin(th), dy = -Math.cos(th);
+        const L = Math.abs(w * dx) + Math.abs(h * dy);
+        const S = { x: (w / 2 - dx * L / 2) / w, y: (h / 2 - dy * L / 2) / h }, E = { x: (w / 2 + dx * L / 2) / w, y: (h / 2 + dy * L / 2) / h };
+        const D = { x: E.x - S.x, y: E.y - S.y };
+        const P = { x: -(D.y * h) / w, y: (D.x * w) / h }; // perpendicular in pixel space, back to node space
+        const a = D.x, b = P.x, c = S.x - 0.5 * P.x, d = D.y, e = P.y, f = S.y - 0.5 * P.y; // gradient → node
+        const det = a * e - b * d || 1e-9;
+        return { type: "GRADIENT_LINEAR",
+          gradientTransform: [[e / det, -b / det, (b * f - e * c) / det], [-d / det, a / det, (d * c - a * f) / det]],
+          gradientStops: g.stops.map((s) => ({ position: Math.min(1, Math.max(0, s.p)), color: { ...rgb(s.c), a: s.a } })) };
+      };
+      const imageHashes = new Map();
+      const imagePaint = (f) => {
+        const img = images[f.ref];
+        if (!img || !img.b64) { report.warnings.push("image " + f.ref + " missing"); return null; }
+        let hash = imageHashes.get(f.ref);
+        if (!hash) {
+          const bytes = Uint8Array.from(atob(img.b64), (c) => c.charCodeAt(0));
+          try { hash = figma.createImage(bytes).hash; } catch (e) { report.warnings.push("image " + f.ref + ": " + e.message); return null; }
+          imageHashes.set(f.ref, hash);
+        }
+        report.images++;
+        return { type: "IMAGE", imageHash: hash, scaleMode: f.fit || "FILL" };
+      };
+      const paints = (fills, w, h) => (fills || []).map((f) => f.t === "solid" ? solid(f.c, f.a) : f.t === "linear" ? gradientPaint(f, w, h) : f.t === "image" ? imagePaint(f) : null).filter(Boolean);
+
+      const applyBox = (n, d) => {
+        n.fills = paints(d.fills, d.w, d.h);
+        if (d.stroke) {
+          n.strokes = [solid(d.stroke.c, d.stroke.a)];
+          n.strokeAlign = "INSIDE";
+          if (d.stroke.sides && "strokeTopWeight" in n) { [n.strokeTopWeight, n.strokeRightWeight, n.strokeBottomWeight, n.strokeLeftWeight] = d.stroke.sides; }
+          else n.strokeWeight = d.stroke.w;
+        }
+        if (d.radius && "topLeftRadius" in n) [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius] = d.radius;
+        if (d.shadows && d.shadows.length) n.effects = d.shadows.map((s) => ({ type: s.inset ? "INNER_SHADOW" : "DROP_SHADOW", color: { ...rgb(s.c), a: s.a }, offset: { x: s.x, y: s.y }, radius: s.blur, spread: s.spread, visible: true, blendMode: "NORMAL" }));
+        if (d.opacity !== undefined) n.opacity = d.opacity;
+        if ("clipsContent" in n) n.clipsContent = !!d.clip;
+      };
+
+      const buildText = async (d) => {
+        const t = figma.createText();
+        const segs = d.text.segs.length ? d.text.segs : [{ s: 0, e: d.text.chars.length, family: "Inter", weight: 400, size: 16, color: { c: "#000000", a: 1 } }];
+        const first = await fontFor(segs[0].family, segs[0].weight, segs[0].italic, segs[0].generic);
+        t.fontName = first;
+        t.characters = d.text.chars;
+        for (const g of segs) {
+          if (g.e <= g.s) continue;
+          t.setRangeFontName(g.s, g.e, await fontFor(g.family, g.weight, g.italic, g.generic));
+          t.setRangeFontSize(g.s, g.e, Math.max(1, g.size));
+          t.setRangeFills(g.s, g.e, [solid(g.color.c, g.color.a)]);
+          if (g.lh) t.setRangeLineHeight(g.s, g.e, { unit: "PIXELS", value: g.lh });
+          if (g.ls) t.setRangeLetterSpacing(g.s, g.e, { unit: "PIXELS", value: g.ls });
+          if (g.deco) t.setRangeTextDecoration(g.s, g.e, g.deco);
+        }
+        t.textAlignHorizontal = d.text.align || "LEFT";
+        if (d.text.single) {
+          t.textAutoResize = "WIDTH_AND_HEIGHT";
+          const extra = d.w - t.width; // keep the visual anchor of centred / right-aligned text
+          d.x += d.text.align === "CENTER" ? extra / 2 : d.text.align === "RIGHT" ? extra : 0;
+          d.y += (d.h - t.height) / 2;
+        } else { t.textAutoResize = "HEIGHT"; t.resize(Math.max(1, d.w + 1), Math.max(1, d.h)); }
+        // a whole-node text style that matches exactly
+        if (segs.length === 1 && textStyles.length) {
+          const g = segs[0], f = t.fontName;
+          const st = textStyles.find((s) => s.fontName.family === f.family && s.fontName.style === f.style && Math.abs(s.fontSize - g.size) < 0.01);
+          if (st) { try { await t.setTextStyleIdAsync(st.id); report.stylesBound++; } catch { /* keep raw */ } }
+        }
+        report.texts++;
+        return t;
+      };
+
+      const build = async (d, parent, parentAuto) => {
+        let n;
+        if (d.k === "text") n = await buildText(d);
+        else if (d.k === "svg") {
+          try { n = figma.createNodeFromSvg(d.svg); n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.svgs++; }
+          catch (e) { n = figma.createFrame(); n.fills = []; n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.warnings.push("svg " + d.name + ": " + e.message); }
+        } else {
+          n = figma.createFrame();
+          n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+          applyBox(n, d);
+        }
+        n.name = d.name || n.name;
+        parent.appendChild(n);
+        report.created++;
+        if (parentAuto && d.abs) n.layoutPositioning = "ABSOLUTE";
+        if (!parentAuto || d.abs) { n.x = d.x; n.y = d.y; }
+        if (d.k === "frame") {
+          const L = d.layout;
+          if (L) {
+            n.layoutMode = L.dir === "v" ? "VERTICAL" : "HORIZONTAL";
+            n.primaryAxisSizingMode = "FIXED"; n.counterAxisSizingMode = "FIXED";
+            n.itemSpacing = L.gap;
+            [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft] = L.pad;
+            n.primaryAxisAlignItems = { start: "MIN", center: "CENTER", end: "MAX", "space-between": "SPACE_BETWEEN" }[L.main] || "MIN";
+            n.counterAxisAlignItems = { start: "MIN", center: "CENTER", end: "MAX", baseline: "BASELINE" }[L.counter] || "MIN";
+            if (L.wrap) { n.layoutWrap = "WRAP"; n.counterAxisSpacing = L.counterGap; }
+            n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+            report.autoLayouts++;
+          }
+          for (const c of d.children || []) await build(c, n, !!L);
+          if (L) for (const c of n.children) if (c.layoutPositioning !== "ABSOLUTE") { try { c.layoutSizingHorizontal = "FIXED"; c.layoutSizingVertical = "FIXED"; } catch { /* text hug */ } }
+        }
+        return n;
+      };
+
+      const parent = o.parentId ? await node(o.parentId) : figma.currentPage;
+      let x = o.position && o.position.x, y = o.position && o.position.y;
+      if (x === undefined && !o.parentId) {
+        // to the right of everything on the page
+        let maxX = 0; for (const c of figma.currentPage.children) maxX = Math.max(maxX, c.x + c.width);
+        x = figma.currentPage.children.length ? Math.ceil((maxX + 200) / 8) * 8 : 0; y = 0;
+      }
+      const root = await build({ ...tree, x: x || 0, y: y || 0, name: o.name || tree.name }, parent, false);
+      if (!o.parentId) { figma.currentPage.selection = [root]; figma.viewport.scrollAndZoomIntoView([root]); }
+      return { rootId: root.id, name: root.name, page: figma.currentPage.name, width: Math.round(root.width), height: Math.round(root.height), ...report };
+    },
   };
 }
