@@ -1,0 +1,102 @@
+// Figma files = figma.com/design tabs of the slimium session. Runs plugin calls and extras in them.
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { installScript, callScript } from "./runtime.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const FILE_URL = /^https:\/\/(www\.)?figma\.com\/(design|file|board|proto)\//;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export class Files {
+  constructor(slim) {
+    this.slim = slim;
+    this.selected = "";
+    this.startedBrowser = false;
+  }
+
+  async tabs() {
+    let out;
+    try {
+      out = await this.slim.tool("tabs");
+    } catch (e) {
+      if (!this.startedBrowser && /not running|no session|unknown session|connect/i.test(e.message) && process.env.FIGMA_ENGINE) {
+        this.startedBrowser = true;
+        const r = spawnSync(join(here, "..", "scripts", "start.sh"), { stdio: "ignore", timeout: 120000 });
+        if (r.status !== 0) throw new Error("the Figma browser is not running and scripts/start.sh failed (exit " + r.status + ")");
+        out = await this.slim.tool("tabs");
+      } else {
+        throw new Error(e.message + " — start the Figma browser first (scripts/start.sh, or set FIGMA_ENGINE so figma-slimium starts it)");
+      }
+    }
+    return (out.tabs || []).filter((t) => FILE_URL.test(t.url || ""));
+  }
+
+  /** Every Figma file tab with its file name and page (when the editor is loaded). */
+  async list() {
+    const tabs = await this.tabs();
+    const files = [];
+    for (const t of tabs) {
+      let info = null;
+      try {
+        info = await this.slim.eval(t.id, "(typeof figma === 'object' && figma && figma.root) ? { fileName: figma.root.name, currentPage: figma.currentPage.name } : null", 5000);
+      } catch { /* tab busy or crashed */ }
+      files.push({ id: t.id.slice(0, 8), tab: t.id, url: t.url, fileName: info ? info.fileName : (t.title || "").replace(/ – Figma$/, ""), currentPage: info ? info.currentPage : null, ready: !!info });
+    }
+    return files;
+  }
+
+  /** Resolve `file` (tab id prefix, file name, or a unique part of it) to a tab id. */
+  async resolve(file) {
+    const want = (file || this.selected || "").trim();
+    const files = await this.list();
+    if (!files.length) throw new Error("no Figma file is open; use open_file with a figma.com/design URL");
+    if (!want) {
+      if (files.length === 1) return files[0].tab;
+      throw new Error("several Figma files are open (" + files.map((f) => f.id + " " + f.fileName).join(", ") + "): pass `file` or call select_file");
+    }
+    const exact = files.filter((f) => f.tab.startsWith(want) || f.fileName === want);
+    if (exact.length === 1) return exact[0].tab;
+    const part = files.filter((f) => f.fileName && f.fileName.toLowerCase().includes(want.toLowerCase()));
+    if (part.length === 1) return part[0].tab;
+    throw new Error((part.length ? "ambiguous" : "no open file matches") + " '" + want + "'; open files: " + files.map((f) => f.id + " " + f.fileName).join(", "));
+  }
+
+  async install(tab, waitMs = 60000) {
+    const dl = Date.now() + waitMs;
+    let reloaded = false;
+    const t0 = Date.now();
+    for (;;) {
+      const r = await this.slim.eval(tab, installScript(), 30000);
+      if (r === "installed" || r === "already") return;
+      if (Date.now() > dl) throw new Error("the Figma editor did not load in this tab (" + r + ")");
+      // A tab that came up blank (seen once on a fresh session) never boots the editor: reload it once.
+      if (!reloaded && Date.now() - t0 > 20000) {
+        reloaded = true;
+        await this.slim.eval(tab, "location.reload(), 1", 10000).catch(() => {});
+      }
+      await sleep(1000);
+    }
+  }
+
+  async exec(file, kind, name, args, timeoutMs = 30000) {
+    const tab = await this.resolve(file);
+    let r = await this.slim.eval(tab, callScript(kind, name, args), timeoutMs);
+    if (r === "__FSL_MISSING__") {
+      await this.install(tab);
+      r = await this.slim.eval(tab, callScript(kind, name, args), timeoutMs);
+    }
+    if (r && r.error) throw new Error(r.error);
+    return r ? r.data : r;
+  }
+
+  /** A figma-mcp-go plugin command, same request/response as the Go bridge. */
+  plugin(file, type, nodeIds, params, timeoutMs) {
+    return this.exec(file, "plugin", type, { nodeIds, params }, timeoutMs);
+  }
+
+  /** One of the page extras (src/page-extras.js). */
+  extra(file, name, args, timeoutMs) {
+    return this.exec(file, "extra", name, args, timeoutMs);
+  }
+}

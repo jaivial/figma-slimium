@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "figma-slimium": {
+      "command": "/ABSOLUTE/PATH/TO/figma-slimium/bin/figma-slimium",
+      "args": [],
+      "env": {
+        "FIGMA_ENGINE": "/ABSOLUTE/PATH/TO/chrome-headless-shell",
+        "FIGMA_PROFILE": "/ABSOLUTE/PATH/TO/figma-logged-in-profile"
+      },
+      "timeout": 300
+    }
+  }
+}

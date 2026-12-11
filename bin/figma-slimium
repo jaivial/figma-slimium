@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// figma-slimium: one MCP server for Figma through slimium (no plugin, no WebSocket leader, no Go binary).
+import { serve } from "../src/server.js";
+serve();

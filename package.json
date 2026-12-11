@@ -1,0 +1,10 @@
+{
+  "name": "figma-slimium",
+  "version": "0.1.0",
+  "description": "One MCP server for Figma through the slimium browser: the figma-mcp-go tools plus design-to-code tools, no plugin or WebSocket leader",
+  "type": "module",
+  "bin": { "figma-slimium": "bin/figma-slimium" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
