@@ -2,9 +2,20 @@
 // one DevTools connection for every call, restarted if it dies.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, delimiter } from "node:path";
+
+/** slimium's path: $SLIMIUM, else PATH, else the usual install dirs (services often run with a short PATH). */
+export function slimiumBin() {
+  if (process.env.SLIMIUM) return process.env.SLIMIUM;
+  for (const d of (process.env.PATH || "").split(delimiter)) if (d && existsSync(join(d, "slimium"))) return join(d, "slimium");
+  for (const p of [join(homedir(), ".local/bin/slimium"), "/usr/local/bin/slimium", "/usr/bin/slimium"]) if (existsSync(p)) return p;
+  return "slimium";
+}
 
 export class Slim {
-  constructor({ bin = process.env.SLIMIUM || "slimium", session = process.env.FIGMA_SESSION || "figma-fork" } = {}) {
+  constructor({ bin = slimiumBin(), session = process.env.FIGMA_SESSION || "figma-fork" } = {}) {
     this.bin = bin;
     this.session = session;
     this.child = null;
@@ -26,6 +37,13 @@ export class Slim {
       if (!p) return;
       this.pending.delete(msg.id);
       msg.error ? p.reject(new Error(msg.error.message || "slimium error")) : p.resolve(msg.result);
+    });
+    // a missing binary must be an error for this call, never an unhandled crash of the server
+    this.child.on("error", (e) => {
+      for (const p of this.pending.values()) p.reject(new Error("cannot run slimium (" + this.bin + "): " + e.message));
+      this.pending.clear();
+      this.child = null;
+      this.ready = null;
     });
     this.child.on("exit", () => {
       for (const p of this.pending.values()) p.reject(new Error("slimium exited"));

@@ -22,7 +22,7 @@ export class Files {
     } catch (e) {
       if (!this.startedBrowser && /not running|no session|unknown session|connect/i.test(e.message) && process.env.FIGMA_ENGINE) {
         this.startedBrowser = true;
-        const r = spawnSync(join(here, "..", "scripts", "start.sh"), { stdio: "ignore", timeout: 120000 });
+        const r = spawnSync(join(here, "..", "scripts", "start.sh"), { stdio: "ignore", timeout: 120000, env: { ...process.env, SLIMIUM: this.slim.bin } });
         if (r.status !== 0) throw new Error("the Figma browser is not running and scripts/start.sh failed (exit " + r.status + ")");
         out = await this.slim.tool("tabs");
       } else {

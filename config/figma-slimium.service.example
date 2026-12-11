@@ -11,6 +11,8 @@ RemainAfterExit=yes
 Environment=FIGMA_ENGINE=/ABSOLUTE/PATH/TO/chrome-headless-shell
 Environment=FIGMA_PROFILE=%h/.cache/figma-fork/profile
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+# the previous owner of the port (cu-fork) may still be closing
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ss -ltn | grep -q ":9395 " || exit 0; sleep 1; done; exit 1'
 ExecStart=/ABSOLUTE/PATH/TO/figma-slimium/scripts/start.sh
 ExecStop=/usr/bin/env slimium --session figma-fork stop
 
