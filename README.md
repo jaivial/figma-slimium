@@ -73,12 +73,12 @@ to Figma's own export; a simple card came out at 1.79 % mismatch through `visual
 
 ## Setup
 
-Requirements: Node ≥ 18, `slimium` ≥ 0.3.2 (with jaivial/slimium#8), a `chrome-headless-shell` binary
-(Chromium 147 works; slimium's own engine stops figma.com's bootstrap), a browser profile logged in to
-figma.com.
+Requirements: Node ≥ 18, `slimium` ≥ 0.3.2 (with jaivial/slimium#8) and a browser profile logged in to
+figma.com. The browser runs on slimium's own engine (headless-shell 156 and Chromium 158 both load
+figma.com, expose `window.figma` and render the canvas with WebGL through SwiftShader); `FIGMA_ENGINE`
+overrides it with another Chromium binary.
 
 ```sh
-export FIGMA_ENGINE=/path/to/chrome-headless-shell
 export FIGMA_PROFILE=$HOME/.cache/figma-fork/profile   # logged in to figma.com
 scripts/start.sh                                       # the browser, as slimium session figma-fork
 scripts/build-figmatocode.sh                           # once, for figma_to_code (optional)
@@ -87,16 +87,17 @@ scripts/build-figmatocode.sh                           # once, for figma_to_code
 MCP entry (pi, Claude Code, Codex, opencode, Cursor, …) — see [`config/mcp.json.example`](config/mcp.json.example):
 
 ```json
-{ "mcpServers": { "figma-slimium": { "command": "/ABSOLUTE/PATH/TO/figma-slimium/bin/figma-slimium", "env": { "FIGMA_ENGINE": "…" }, "timeout": 300 } } }
+{ "mcpServers": { "figma-slimium": { "command": "/ABSOLUTE/PATH/TO/figma-slimium/bin/figma-slimium", "timeout": 300 } } }
 ```
 
-With `FIGMA_ENGINE` in its environment the server starts the browser itself when the session is not
-running. A systemd user unit is in [`config/figma-slimium.service.example`](config/figma-slimium.service.example).
+The server starts the browser itself (scripts/start.sh) when the session is not running, unless
+`FIGMA_AUTOSTART=0`. A systemd user unit is in [`config/figma-slimium.service.example`](config/figma-slimium.service.example).
 
 | env | default | |
 | --- | --- | --- |
 | `FIGMA_SESSION` | `figma-fork` | slimium session of the Figma browser |
-| `FIGMA_ENGINE` | — | chrome-headless-shell; enables auto-start |
+| `FIGMA_ENGINE` | slimium's engine | optional engine binary override |
+| `FIGMA_AUTOSTART` | `1` | `0` = never start the browser from the MCP server |
 | `FIGMA_PROFILE` | `~/.cache/figma-fork/profile` | logged-in profile |
 | `FIGMA_CDP_PORT` | `9395` | DevTools port |
 | `FIGMA_TO_CODE_JS` | `~/.cache/figma-slimium/figmatocode.js` | FigmaToCode bundle |

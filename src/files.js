@@ -20,13 +20,13 @@ export class Files {
     try {
       out = await this.slim.tool("tabs");
     } catch (e) {
-      if (!this.startedBrowser && /not running|no session|unknown session|connect/i.test(e.message) && process.env.FIGMA_ENGINE) {
+      if (!this.startedBrowser && /not running|no session|unknown session|connect/i.test(e.message) && process.env.FIGMA_AUTOSTART !== "0") {
         this.startedBrowser = true;
         const r = spawnSync(join(here, "..", "scripts", "start.sh"), { stdio: "ignore", timeout: 120000, env: { ...process.env, SLIMIUM: this.slim.bin } });
         if (r.status !== 0) throw new Error("the Figma browser is not running and scripts/start.sh failed (exit " + r.status + ")");
         out = await this.slim.tool("tabs");
       } else {
-        throw new Error(e.message + " — start the Figma browser first (scripts/start.sh, or set FIGMA_ENGINE so figma-slimium starts it)");
+        throw new Error(e.message + " — start the Figma browser first (scripts/start.sh; auto-start is off with FIGMA_AUTOSTART=0)");
       }
     }
     return (out.tabs || []).filter((t) => FILE_URL.test(t.url || ""));
