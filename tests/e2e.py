@@ -3,7 +3,7 @@
 at the end (also on failure); the file's own content is only read.
 
   FIGMA_FILE_URL=https://www.figma.com/design/KEY/...  python3 tests/e2e.py
-  (the browser must be running: scripts/start.sh, or FIGMA_ENGINE set for auto-start)
+  (the browser must be running: scripts/start.sh, or the MCP server's auto-start)
 """
 import base64, json, os, struct, subprocess, sys, tempfile, time, zlib
 

@@ -1,5 +1,5 @@
 # ~/.config/systemd/user/figma-slimium.service — the Figma browser as slimium session figma-fork.
-# figma-slimium (the MCP server) attaches to it; it can also start it itself when FIGMA_ENGINE is set.
+# figma-slimium (the MCP server) attaches to it; it can also start it itself (FIGMA_AUTOSTART=0 turns that off).
 # Fill the paths, then: systemctl --user daemon-reload && systemctl --user enable --now figma-slimium
 [Unit]
 Description=Figma browser for figma-slimium (slimium session figma-fork, CDP :9395)
@@ -8,7 +8,6 @@ After=network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-Environment=FIGMA_ENGINE=/ABSOLUTE/PATH/TO/chrome-headless-shell
 Environment=FIGMA_PROFILE=%h/.cache/figma-fork/profile
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
 # the previous owner of the port (cu-fork) may still be closing
