@@ -16,7 +16,12 @@ for (const t of TOOLS) {
 ok("every tool has a description, a handler and declared required properties");
 new Function("return " + installScript()); ok("page runtime parses (version " + VERSION + ")");
 new Function("return " + callScript("plugin", "get_metadata", {})); new Function("return " + callScript("extra", "tokens", ["css", null]));
+new Function("return " + callScript("extra", "evalFast", ["return 1", null]));
+new Function("return " + callScript("extra", "buildFromDomBatch", [[], {}]));
 ok("call scripts parse");
+assert.ok(names.includes("code_to_figma_batch"), "code_to_figma_batch tool registered");
+assert.ok("trackChanges" in TOOLS.find((t) => t.name === "execute_code").props, "execute_code.trackChanges registered");
+ok("batch and fast-eval tools present");
 
 const p = spawn(new URL("../bin/figma-slimium", import.meta.url).pathname, [], { stdio: ["pipe", "pipe", "inherit"] });
 const replies = new Map(); let buf = "";
