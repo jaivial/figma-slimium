@@ -49,6 +49,8 @@ export class Files {
   /** Resolve `file` (tab id prefix, file name, or a unique part of it) to a tab id. */
   async resolve(file) {
     const want = (file || this.selected || "").trim();
+    // A full tab id needs no listing (which runs JS in every open file). If the tab is gone, eval reports it.
+    if (/^[0-9A-F]{32}$/i.test(want)) return want;
     const files = await this.list();
     if (!files.length) throw new Error("no Figma file is open; use open_file with a figma.com/design URL");
     if (!want) {

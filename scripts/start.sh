@@ -5,6 +5,7 @@
 #   FIGMA_PROFILE   user-data-dir logged in to figma.com   (default ~/.cache/figma-fork/profile)
 #   FIGMA_SESSION   slimium session                        (default figma-fork)
 #   FIGMA_CDP_PORT  DevTools port                          (default 9395)
+#   FIGMA_PROFILE_LEVEL  slimium memory profile              (default speed; needs slimium with that profile)
 #   FIGMA_FILE_URL  optional file to open at start
 #
 # The session keeper holds the local-network grant: without it figma.com cannot reach the Figma
@@ -20,7 +21,7 @@ UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrom
 s() { env -u SLIM_AGENT "$SL" --session "$SESSION" "$@"; }
 if ! s status >/dev/null 2>&1; then
   # --no-gov: never park or collect a file tab
-  s start "${ENGINE_ARGS[@]}" --user-data-dir "$PROFILE" --port "$CDP" --no-gov -- \
+  s start --profile "${FIGMA_PROFILE_LEVEL:-speed}" "${ENGINE_ARGS[@]}" --user-data-dir "$PROFILE" --port "$CDP" --no-gov -- \
     "--user-agent=$UA" --password-store=basic --use-mock-keychain \
     --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --window-size=1600,1000
 fi

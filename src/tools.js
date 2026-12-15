@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve, relative, isAbsolute, extname } from "node:path";
 import { tmpdir, homedir } from "node:os";
-import { capturePage } from "./capture.js";
+import { capturePage, settlePage } from "./capture.js";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 const S = (description, extra = {}) => ({ type: "string", description, ...extra });
@@ -544,8 +544,8 @@ export const TOOLS = [
       try {
         await ctx.slim.tool("slim_cdp", { tab: src, method: "Emulation.setDeviceMetricsOverride", params: { width, height, deviceScaleFactor: 1, mobile: width < 600 } });
         await new Promise((r) => setTimeout(r, a.waitMs >= 0 ? a.waitMs : 1000));
-        // scroll through once so lazy images load, then back to the top
-        await ctx.slim.eval(src, "(async () => { const H = document.documentElement.scrollHeight; for (let y = 0; y < H; y += innerHeight) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 80)); } scrollTo(0, 0); await new Promise((r) => setTimeout(r, 400)); return H; })()", 120000);
+        // scroll through once so lazy images load, then back to the top (skipped when nothing can be pending)
+        await ctx.slim.eval(src, "(" + settlePage.toString() + ")()", 120000);
         cap = await ctx.slim.eval(src, "(" + capturePage.toString() + ")(" + JSON.stringify({ selector: a.selector || null, maxNodes: a.maxNodes || 1500, autoLayout: a.autoLayout || "auto" }) + ")", 180000);
         if (!cap || cap.error) throw new Error((cap && cap.error) || "capture failed");
         // images the page would not hand over (cross-origin): take them from the browser's own render

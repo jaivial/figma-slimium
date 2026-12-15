@@ -321,3 +321,16 @@ export async function capturePage(opts) {
   }
   return { tree, images, counts, warnings, rect: { x: top.left + scrollX, y: top.top + scrollY, w: top.width, h: tree.h }, title: document.title };
 }
+
+// Runs in the SOURCE page before capturePage. Lazy images and scroll-triggered content only exist when
+// the page is taller than the viewport; a page that fits, with its images decoded, has nothing to wait for.
+export async function settlePage() {
+  const H = document.documentElement.scrollHeight;
+  if (document.fonts && document.fonts.ready) await document.fonts.ready;
+  const pending = () => [...document.images].some((i) => !i.complete);
+  if (H <= innerHeight && !pending()) return H;
+  for (let y = 0; y < H; y += innerHeight) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 80)); }
+  scrollTo(0, 0);
+  await new Promise((r) => setTimeout(r, 400));
+  return H;
+}
