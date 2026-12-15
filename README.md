@@ -101,6 +101,7 @@ The server starts the browser itself (scripts/start.sh) when the session is not 
 | `FIGMA_PROFILE` | `~/.cache/figma-fork/profile` | logged-in profile |
 | `FIGMA_CDP_PORT` | `9395` | DevTools port |
 | `FIGMA_PROFILE_LEVEL` | `speed` | slimium memory profile; `balanced` uses less RAM but slows large files (and is the one to set with a slimium that has no `speed`) |
+| `FIGMA_GPU` | `auto` | `auto` uses WSL2 D3D12 hardware GPU over an invisible Xvfb when `/dev/dxg` + `google-chrome` + `Xvfb` exist, else `swiftshader` |
 | `FIGMA_TO_CODE_JS` | `~/.cache/figma-slimium/figmatocode.js` | FigmaToCode bundle |
 | `SLIMIUM` | `slimium` | slimium binary |
 
