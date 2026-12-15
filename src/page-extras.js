@@ -85,6 +85,17 @@ export function pageExtras(figma) {
   };
 
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const compiledCodeCache = new Map();
+  const compileAsync = (sig, code) => {
+    const key = sig + "\0" + code;
+    let fn = compiledCodeCache.get(key);
+    if (!fn) {
+      if (compiledCodeCache.size > 16) compiledCodeCache.clear();
+      fn = new AsyncFunction(...sig.split(","), code);
+      compiledCodeCache.set(key, fn);
+    }
+    return fn;
+  };
 
   const api = {
     async pages() {
@@ -335,7 +346,7 @@ export function pageExtras(figma) {
     async buildFromDomBatch(items, opts) {
       opts = opts || {};
       if (opts.buildCode) {
-        const fn = new AsyncFunction("figma", "items", "extras", opts.buildCode);
+        const fn = compileAsync("figma,items,extras", opts.buildCode);
         const result = await fn(figma, items, api);
         try {
           return result === undefined ? null : JSON.parse(JSON.stringify(result));
@@ -343,7 +354,7 @@ export function pageExtras(figma) {
           return String(result);
         }
       }
-      const postFn = opts.postCode ? new AsyncFunction("figma", "root", "item", "extras", opts.postCode) : null;
+      const postFn = opts.postCode ? compileAsync("figma,root,item,extras", opts.postCode) : null;
       const results = [];
       for (const it of items) {
         const built = await api.buildFromDom(it.tree, it.images, it.options);
@@ -477,17 +488,20 @@ export function pageExtras(figma) {
       const paints = (fills, w, h) => (fills || []).map((f) => f.t === "solid" ? solid(f.c, f.a) : f.t === "linear" ? gradientPaint(f, w, h) : f.t === "image" ? imagePaint(f) : null).filter(Boolean);
 
       const applyBox = (n, d) => {
-        n.fills = paints(d.fills, d.w, d.h);
+        if (d.fills && d.fills.length) n.fills = paints(d.fills, d.w, d.h);
         if (d.stroke) {
           n.strokes = [solid(d.stroke.c, d.stroke.a)];
-          n.strokeAlign = "INSIDE";
           if (d.stroke.sides && "strokeTopWeight" in n) { [n.strokeTopWeight, n.strokeRightWeight, n.strokeBottomWeight, n.strokeLeftWeight] = d.stroke.sides; }
-          else n.strokeWeight = d.stroke.w;
+          else if (d.stroke.w !== 1) n.strokeWeight = d.stroke.w;
         }
-        if (d.radius && "topLeftRadius" in n) [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius] = d.radius;
+        if (d.radius && "topLeftRadius" in n) {
+          const r = d.radius;
+          if (r[0] === r[1] && r[0] === r[2] && r[0] === r[3]) { if (r[0]) n.cornerRadius = r[0]; }
+          else { if (r[0]) n.topLeftRadius = r[0]; if (r[1]) n.topRightRadius = r[1]; if (r[2]) n.bottomRightRadius = r[2]; if (r[3]) n.bottomLeftRadius = r[3]; }
+        }
         if (d.shadows && d.shadows.length) n.effects = d.shadows.map((s) => ({ type: s.inset ? "INNER_SHADOW" : "DROP_SHADOW", color: { ...rgb(s.c), a: s.a }, offset: { x: s.x, y: s.y }, radius: s.blur, spread: s.spread, visible: true, blendMode: "NORMAL" }));
-        if (d.opacity !== undefined) n.opacity = d.opacity;
-        if ("clipsContent" in n) n.clipsContent = !!d.clip;
+        if (d.opacity !== undefined && d.opacity !== 1) n.opacity = d.opacity;
+        if (d.clip && "clipsContent" in n) n.clipsContent = true;
       };
 
       const buildText = async (d) => {
@@ -514,70 +528,89 @@ export function pageExtras(figma) {
             if (g.deco) t.setRangeTextDecoration(g.s, g.e, g.deco);
           }
         }
-        t.textAlignHorizontal = d.text.align || "LEFT";
+        if (d.text.align && d.text.align !== "LEFT") t.textAlignHorizontal = d.text.align;
         if (d.text.single) {
-          t.textAutoResize = "WIDTH_AND_HEIGHT";
           const extra = d.w - t.width; // keep the visual anchor of centred / right-aligned text
           d.x += d.text.align === "CENTER" ? extra / 2 : d.text.align === "RIGHT" ? extra : 0;
           d.y += (d.h - t.height) / 2;
-        } else { t.textAutoResize = "HEIGHT"; t.resize(Math.max(1, d.w + 1), Math.max(1, d.h)); }
+        } else { t.textAutoResize = "HEIGHT"; t.resizeWithoutConstraints(Math.max(1, d.w + 1), Math.max(1, d.h)); }
         // a whole-node text style that matches exactly
         if (segs.length === 1 && textStyleMap && textStyleMap.size) {
           const g = segs[0];
           const st = textStyleMap.get(first.family + "|" + first.style + "|" + Math.round(g.size * 100));
-          if (st) { try { await t.setTextStyleIdAsync(st.id); report.stylesBound++; } catch { /* keep raw */ } }
+          if (st) {
+            try { t.textStyleId = st.id; report.stylesBound++; }
+            catch { try { await t.setTextStyleIdAsync(st.id); report.stylesBound++; } catch { /* keep raw */ } }
+          }
         }
         report.texts++;
         return t;
       };
 
-      const build = async (d, parent, parentAuto) => {
+      const parent = o.parentId ? await node(o.parentId) : figma.currentPage;
+      const scratch = figma.createFrame();
+      parent.appendChild(scratch);
+      scratch.x = -50000; scratch.y = -50000; scratch.fills = []; scratch.clipsContent = false;
+      const tplFrame = figma.createFrame();
+      scratch.appendChild(tplFrame);
+      tplFrame.fills = []; tplFrame.clipsContent = false;
+
+      const build = async (d, par, parentAuto) => {
         let n;
         if (d.k === "text") n = await buildText(d);
         else if (d.k === "svg") {
           if (d.svg) {
-            try { n = figma.createNodeFromSvg(d.svg); n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.svgs++; }
-            catch (e) { n = figma.createFrame(); n.fills = []; n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.warnings.push("svg " + d.name + ": " + e.message); }
+            try { n = figma.createNodeFromSvg(d.svg); n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.svgs++; }
+            catch (e) { n = tplFrame.clone(); n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.warnings.push("svg " + d.name + ": " + e.message); }
           } else {
-            n = figma.createFrame(); n.fills = []; n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+            n = tplFrame.clone(); n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h));
           }
         } else {
-          n = figma.createFrame();
-          n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+          n = tplFrame.clone();
+          n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h));
           applyBox(n, d);
         }
-        n.name = d.name || n.name;
-        parent.appendChild(n);
+        if (d.name) n.name = d.name;
+        par.appendChild(n);
         report.created++;
         if (parentAuto && d.abs) n.layoutPositioning = "ABSOLUTE";
-        if (!parentAuto || d.abs) { n.x = d.x; n.y = d.y; }
+        if (!parentAuto || d.abs) { if (d.x) n.x = d.x; if (d.y) n.y = d.y; }
         if (d.k === "frame") {
           const L = d.layout;
           if (L) {
             n.layoutMode = L.dir === "v" ? "VERTICAL" : "HORIZONTAL";
             n.primaryAxisSizingMode = "FIXED"; n.counterAxisSizingMode = "FIXED";
-            n.itemSpacing = L.gap;
-            [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft] = L.pad;
-            n.primaryAxisAlignItems = { start: "MIN", center: "CENTER", end: "MAX", "space-between": "SPACE_BETWEEN" }[L.main] || "MIN";
-            n.counterAxisAlignItems = { start: "MIN", center: "CENTER", end: "MAX", baseline: "BASELINE" }[L.counter] || "MIN";
-            if (L.wrap) { n.layoutWrap = "WRAP"; n.counterAxisSpacing = L.counterGap; }
-            n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+            if (L.gap) n.itemSpacing = L.gap;
+            if (L.pad[0]) n.paddingTop = L.pad[0];
+            if (L.pad[1]) n.paddingRight = L.pad[1];
+            if (L.pad[2]) n.paddingBottom = L.pad[2];
+            if (L.pad[3]) n.paddingLeft = L.pad[3];
+            const pa = { start: "MIN", center: "CENTER", end: "MAX", "space-between": "SPACE_BETWEEN" }[L.main] || "MIN";
+            const ca = { start: "MIN", center: "CENTER", end: "MAX", baseline: "BASELINE" }[L.counter] || "MIN";
+            if (pa !== "MIN") n.primaryAxisAlignItems = pa;
+            if (ca !== "MIN") n.counterAxisAlignItems = ca;
+            if (L.wrap) { n.layoutWrap = "WRAP"; if (L.counterGap) n.counterAxisSpacing = L.counterGap; }
+            n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h));
             report.autoLayouts++;
           }
           for (const c of d.children || []) await build(c, n, !!L);
-          if (L) for (const c of n.children) if (c.layoutPositioning !== "ABSOLUTE") { try { c.layoutSizingHorizontal = "FIXED"; c.layoutSizingVertical = "FIXED"; } catch { /* text hug */ } }
+          if (L) for (const c of n.children) if (c.type === "TEXT" && c.layoutPositioning !== "ABSOLUTE") { try { c.layoutSizingHorizontal = "FIXED"; c.layoutSizingVertical = "FIXED"; } catch { /* text hug */ } }
         }
         return n;
       };
 
-      const parent = o.parentId ? await node(o.parentId) : figma.currentPage;
       let x = o.position && o.position.x, y = o.position && o.position.y;
       if (x === undefined && !o.parentId) {
         // to the right of everything on the page
         let maxX = 0; for (const c of figma.currentPage.children) maxX = Math.max(maxX, c.x + c.width);
         x = figma.currentPage.children.length ? Math.ceil((maxX + 200) / 8) * 8 : 0; y = 0;
       }
-      const root = await build({ ...tree, x: x || 0, y: y || 0, name: o.name || tree.name }, parent, false);
+      let root;
+      try {
+        root = await build({ ...tree, x: x || 0, y: y || 0, name: o.name || tree.name }, parent, false);
+      } finally {
+        scratch.remove();
+      }
       if (!o.parentId) { figma.currentPage.selection = [root]; figma.viewport.scrollAndZoomIntoView([root]); }
       let post = undefined;
       if (o.postCode) {

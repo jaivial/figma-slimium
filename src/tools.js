@@ -140,8 +140,7 @@ export const TOOLS = [
     run: async (a, ctx) => {
       const url = /^https?:\/\//.test(a.url) ? a.url : "https://www.figma.com/design/" + a.url.trim();
       if (!/figma\.com\/(design|file|board|proto)\//.test(url)) throw new Error("not a figma.com file URL: " + url);
-      const opened = await ctx.slim.tool("open", { url, background: true, wait: "load" });
-      const tab = opened.id || opened.tab || opened.target;
+      const tab = await ctx.files.openTab(url);
       if (!tab) throw new Error("the browser did not report the new tab");
       await ctx.files.install(tab, 90000);
       if (a.select !== false) ctx.files.selected = tab;

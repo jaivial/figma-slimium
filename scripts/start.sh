@@ -54,6 +54,17 @@ if ! s status >/dev/null 2>&1; then
 fi
 s grant add figma --origin https://www.figma.com --permission localNetworkAccess,localNetwork,loopbackNetwork
 if [ -n "${FIGMA_FILE_URL:-}" ] && ! s --json tabs | grep -q '"url":"https://www.figma.com/design/'; then
-  s open "$FIGMA_FILE_URL" --background >/dev/null
+  if [ "${FIGMA_PATCH_PERF_REGISTRY:-1}" = "0" ]; then
+    s open "$FIGMA_FILE_URL" --background >/dev/null
+  else
+    TID=$(s --json open about:blank --background | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    if [ -n "$TID" ]; then
+      s --tab "$TID" cdp Page.enable >/dev/null 2>&1 || true
+      s --tab "$TID" cdp Page.addScriptToEvaluateOnNewDocument '{"source":"(()=>{const O=window.FinalizationRegistry;if(!O||O.__fslPatched)return;class P extends O{constructor(c){if(typeof c===\"function\"&&String(c).includes(\".operations.indexOf(\")){super(()=>{});this.__n=true}else super(c)}register(a,b,c){if(!this.__n)return super.register(a,b,c)}unregister(a){return this.__n?false:super.unregister(a)}}P.__fslPatched=true;window.FinalizationRegistry=P})()"}' >/dev/null 2>&1 || true
+      s --tab "$TID" nav "$FIGMA_FILE_URL" --wait load >/dev/null
+    else
+      s open "$FIGMA_FILE_URL" --background >/dev/null
+    fi
+  fi
 fi
 s tabs

@@ -8,6 +8,34 @@ const here = dirname(fileURLToPath(import.meta.url));
 const FILE_URL = /^https:\/\/(www\.)?figma\.com\/(design|file|board|proto)\//;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Workaround for an O(1e6) linear scan in Figma's perf telemetry FinalizationRegistry
+// (`e.operations.indexOf(t)` on Array(1e6)) that freezes the renderer for 10-30s during
+// heavy plugin writes. Matches only that specific callback; disable with FIGMA_PATCH_PERF_REGISTRY=0.
+export const PERF_REGISTRY_GUARD = `(() => {
+  const Orig = window.FinalizationRegistry;
+  if (!Orig || Orig.__fslPatched) return;
+  class PatchedFR extends Orig {
+    constructor(cb) {
+      if (typeof cb === "function" && String(cb).includes(".operations.indexOf(")) {
+        super(() => {});
+        this.__fslNoop = true;
+      } else {
+        super(cb);
+      }
+    }
+    register(target, held, token) {
+      if (this.__fslNoop) return;
+      return super.register(target, held, token);
+    }
+    unregister(token) {
+      if (this.__fslNoop) return false;
+      return super.unregister(token);
+    }
+  }
+  PatchedFR.__fslPatched = true;
+  window.FinalizationRegistry = PatchedFR;
+})();`;
+
 export class Files {
   constructor(slim) {
     this.slim = slim;
@@ -39,7 +67,7 @@ export class Files {
     for (const t of tabs) {
       let info = null;
       try {
-        info = await this.slim.eval(t.id, "(typeof figma === 'object' && figma && figma.root) ? { fileName: figma.root.name, currentPage: figma.currentPage.name } : null", 5000);
+        info = await this.slim.eval(t.id, "(typeof figma === 'object' && figma && figma.root) ? { fileName: figma.root.name, currentPage: figma.currentPage.name } : null", 15000);
       } catch { /* tab busy or crashed */ }
       files.push({ id: t.id.slice(0, 8), tab: t.id, url: t.url, fileName: info ? info.fileName : (t.title || "").replace(/ – Figma$/, ""), currentPage: info ? info.currentPage : null, ready: !!info });
     }
@@ -62,6 +90,22 @@ export class Files {
     const part = files.filter((f) => f.fileName && f.fileName.toLowerCase().includes(want.toLowerCase()));
     if (part.length === 1) return part[0].tab;
     throw new Error((part.length ? "ambiguous" : "no open file matches") + " '" + want + "'; open files: " + files.map((f) => f.id + " " + f.fileName).join(", "));
+  }
+
+  async openTab(url) {
+    if (process.env.FIGMA_PATCH_PERF_REGISTRY === "0") {
+      const opened = await this.slim.tool("open", { url, background: true, wait: "load" });
+      return opened.id || opened.tab || opened.target;
+    }
+    const opened = await this.slim.tool("open", { url: "about:blank", background: true });
+    const tab = opened.id || opened.tab || opened.target;
+    if (!tab) throw new Error("the browser did not report the new tab");
+    await this.slim.tool("slim_cli", { argv: ["--tab", tab, "cdp", "Page.enable"] }).catch(() => {});
+    await this.slim.tool("slim_cli", {
+      argv: ["--tab", tab, "cdp", "Page.addScriptToEvaluateOnNewDocument", JSON.stringify({ source: PERF_REGISTRY_GUARD })],
+    }).catch(() => {});
+    await this.slim.tool("slim_cli", { argv: ["--tab", tab, "nav", url, "--wait", "load"] });
+    return tab;
   }
 
   async install(tab, waitMs = 60000) {
