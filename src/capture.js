@@ -10,26 +10,51 @@ export async function capturePage(opts) {
   const counts = { frames: 0, texts: 0, images: 0, svgs: 0, autoLayouts: 0, absoluteFallbacks: 0, capped: 0 };
   const images = {}; let imgSeq = 0; let nodeCount = 0;
   const warnings = [];
+  const pending = [];
+  const skipSvgRe = opts.skipSvgMarkup ? new RegExp(opts.skipSvgMarkup) : null;
   const px = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
   const r1 = (v) => Math.round(v * 10) / 10;
   const clean = (s) => String(s).replace(/\s+/g, " ").trim();
-  const ctx2d = document.createElement("canvas").getContext("2d");
+  const csCache = new WeakMap();
+  const gcs = (el) => { let cs = csCache.get(el); if (!cs) { cs = getComputedStyle(el); csCache.set(el, cs); } return cs; };
+  let ctx2d = null;
+  const colorCache = new Map();
+  const hex2 = (x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0");
 
   // any CSS color (oklch, color-mix, named...) → {c:'#rrggbb', a}
   const color = (css) => {
-    if (!css || css === "transparent") return null;
+    if (!css || css === "transparent" || css === "rgba(0, 0, 0, 0)") return null;
+    const hit = colorCache.get(css);
+    if (hit !== undefined) return hit;
+    let res = null;
+    if (css.charCodeAt(0) === 114 && css.startsWith("rgb")) {
+      const m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[\s,/]+([\d.]+))?\s*\)$/.exec(css);
+      if (m) {
+        const r = +m[1], g = +m[2], b = +m[3], a = m[4] === undefined ? 1 : +m[4];
+        if (a > 0.01 && Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+          res = { c: "#" + hex2(r) + hex2(g) + hex2(b), a: Math.round(a * 1000) / 1000 };
+        }
+        colorCache.set(css, res);
+        return res;
+      }
+    }
+    if (!ctx2d) ctx2d = document.createElement("canvas").getContext("2d");
     ctx2d.fillStyle = "#000"; ctx2d.fillStyle = css;
     const v = String(ctx2d.fillStyle);
     let r, g, b, a = 1;
     if (v[0] === "#") { r = parseInt(v.slice(1, 3), 16); g = parseInt(v.slice(3, 5), 16); b = parseInt(v.slice(5, 7), 16); }
     else {
-      const m = v.match(/\(([^)]+)\)/); if (!m) return null;
-      const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
-      [r, g, b] = p; a = p.length > 3 ? p[3] : 1;
+      const m = v.match(/\(([^)]+)\)/);
+      if (m) {
+        const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+        [r, g, b] = p; a = p.length > 3 ? p[3] : 1;
+      }
     }
-    if (![r, g, b, a].every(Number.isFinite) || a <= 0.01) return null;
-    const h = (x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0");
-    return { c: "#" + h(r) + h(g) + h(b), a: Math.round(a * 1000) / 1000 };
+    if ([r, g, b, a].every(Number.isFinite) && a > 0.01) {
+      res = { c: "#" + hex2(r) + hex2(g) + hex2(b), a: Math.round(a * 1000) / 1000 };
+    }
+    colorCache.set(css, res);
+    return res;
   };
 
   const splitTop = (s) => { // split on commas not inside parentheses
@@ -104,7 +129,7 @@ export async function capturePage(opts) {
   const INLINE = /^(inline|inline-block|contents)$/;
   const isInlineOnly = (el) => { // all descendants inline with text: one rich text node
     for (const c of el.children) {
-      const cs = getComputedStyle(c);
+      const cs = gcs(c);
       if (!INLINE.test(cs.display) || /^(IMG|SVG|svg|BUTTON|INPUT|SELECT|TEXTAREA|VIDEO|CANVAS|IFRAME)$/.test(c.tagName) || cs.display === "inline-block" && (px(cs.paddingLeft) + px(cs.paddingRight) > 0 || color(cs.backgroundColor) || border(cs))) return false;
       if (!isInlineOnly(c)) return false;
     }
@@ -122,7 +147,7 @@ export async function capturePage(opts) {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     let prevSpace = true;
     for (let t = walker.nextNode(); t; t = walker.nextNode()) {
-      const pcs = getComputedStyle(t.parentElement);
+      const pcs = gcs(t.parentElement);
       if (!visible(t.parentElement, pcs)) continue;
       let s = /^(pre|pre-wrap|pre-line|break-spaces)$/.test(pcs.whiteSpace) ? t.textContent : t.textContent.replace(/\s+/g, " ");
       if (prevSpace) s = s.replace(/^ /, "");
@@ -145,8 +170,9 @@ export async function capturePage(opts) {
     };
   };
 
-  const imageRef = async (el, rect, src, fit) => {
+  const imageRef = (el, rect, src, fit) => {
     const ref = "img" + (++imgSeq);
+    const clip = { x: rect.left + scrollX, y: rect.top + scrollY, w: rect.width, h: rect.height };
     let b64 = null, mime = "image/png";
     try {
       if (el && el.tagName === "IMG" && el.complete && el.naturalWidth) {
@@ -154,14 +180,25 @@ export async function capturePage(opts) {
         c.getContext("2d").drawImage(el, 0, 0); b64 = c.toDataURL("image/png").split(",")[1];
       }
     } catch { b64 = null; } // tainted: cross-origin
-    if (!b64 && src) {
-      try {
-        const r = await fetch(src, { mode: "cors" });
-        if (r.ok) { const buf = new Uint8Array(await r.arrayBuffer()); mime = r.headers.get("content-type") || mime;
-          let s = ""; for (let i = 0; i < buf.length; i += 8192) s += String.fromCharCode.apply(null, buf.subarray(i, i + 8192)); b64 = btoa(s); }
-      } catch { b64 = null; }
+    if (b64) {
+      images[ref] = { b64 };
+    } else if (src) {
+      pending.push((async () => {
+        let fetched = null;
+        try {
+          const r = await fetch(src, { mode: "cors" });
+          if (r.ok) {
+            const buf = new Uint8Array(await r.arrayBuffer());
+            mime = r.headers.get("content-type") || mime;
+            let s = ""; for (let i = 0; i < buf.length; i += 8192) s += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+            fetched = btoa(s);
+          }
+        } catch { fetched = null; }
+        images[ref] = fetched && /^image\/(png|jpe?g|gif|webp)/.test(mime) ? { b64: fetched } : { clip };
+      })());
+    } else {
+      images[ref] = { clip };
     }
-    images[ref] = b64 && /^image\/(png|jpe?g|gif|webp)/.test(mime) ? { b64 } : { clip: { x: rect.left + scrollX, y: rect.top + scrollY, w: rect.width, h: rect.height } };
     return { ref, fit };
   };
 
@@ -179,7 +216,7 @@ export async function capturePage(opts) {
     const gapCss = px(dir === "h" ? cs.columnGap : cs.rowGap);
     const pos = (k) => (dir === "h" ? k.x : k.y), size = (k) => (dir === "h" ? k.w : k.h);
     const gaps = inflow.slice(1).map((k, i) => pos(k) - (pos(inflow[i]) + size(inflow[i])));
-    const main = { "flex-start": "start", start: "start", normal: "start", left: "start", "flex-end": "end", end: "end", right: "end", center: "center", "space-between": "space-between" }[cs.justifyContent];
+    const main = { "flex-start": "start", "flow-start": "start", start: "start", normal: "start", left: "start", "flex-end": "end", "flow-end": "end", end: "end", right: "end", center: "center", "space-between": "space-between" }[cs.justifyContent];
     if (!main) return null;
     const wrap = cs.flexWrap === "wrap";
     const tol = 1.5;
@@ -189,22 +226,22 @@ export async function capturePage(opts) {
     }
     // margins break the model (Figma has none)
     for (const k of inflow) if (k._margin > tol) return null;
-    const counter = { "flex-start": "start", start: "start", "flex-end": "end", end: "end", center: "center", baseline: "baseline", stretch: "start", normal: "start" }[cs.alignItems] || "start";
+    const counter = { "flex-start": "start", "flow-start": "start", start: "start", "flex-end": "end", "flow-end": "end", end: "end", center: "center", baseline: "baseline", stretch: "start", normal: "start" }[cs.alignItems] || "start";
     return { dir, gap: main === "space-between" ? 0 : r1(gapCss), pad: pad.map(r1), main, counter, wrap, counterGap: wrap ? r1(px(dir === "h" ? cs.rowGap : cs.columnGap)) : 0 };
   };
 
-  const node = async (el, parentRect, depth) => {
+  const node = (el, parentRect, depth) => {
     if (nodeCount >= maxNodes) { counts.capped++; return null; }
     const tag = el.tagName;
     if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|META|LINK|HEAD)$/.test(tag)) return null;
-    const cs = getComputedStyle(el);
+    const cs = gcs(el);
     if (!visible(el, cs)) return null;
     const rect = el.getBoundingClientRect();
     if (rect.width < 0.5 || rect.height < 0.5) {
       // zero-size wrappers (uncleared floats, height:0 boxes) still show their children, unless they clip
       if (!el.children.length || cs.overflow !== "visible") return null;
       const out = [];
-      for (const c of el.children) { const k = await node(c, parentRect, depth); if (Array.isArray(k)) out.push(...k); else if (k) out.push(k); }
+      for (const c of el.children) { const k = node(c, parentRect, depth); if (Array.isArray(k)) out.push(...k); else if (k) out.push(k); }
       return out.length ? out : null;
     }
     nodeCount++;
@@ -217,13 +254,16 @@ export async function capturePage(opts) {
 
     if (el instanceof SVGElement) {
       if (tag.toLowerCase() !== "svg") return null;
+      const cur = color(cs.color);
+      counts.svgs++;
+      if (skipSvgRe && skipSvgRe.test(el.getAttribute("data-name") || "")) {
+        return { ...base, k: "svg", color: cur };
+      }
       const clone = el.cloneNode(true);
       clone.setAttribute("width", rect.width); clone.setAttribute("height", rect.height);
       if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-      const cur = color(cs.color);
       let markup = new XMLSerializer().serializeToString(clone);
       if (cur) markup = markup.replace(/currentColor/g, cur.c);
-      counts.svgs++;
       return { ...base, k: "svg", svg: markup };
     }
 
@@ -235,7 +275,7 @@ export async function capturePage(opts) {
         const g = gradient(layer);
         if (g) fills.push(g);
         const u = /^url\(["']?(.*?)["']?\)$/.exec(layer);
-        if (u) fills.push({ t: "image", ...(await imageRef(null, rect, u[1], cs.backgroundSize === "contain" ? "FIT" : "FILL")) });
+        if (u) fills.push({ t: "image", ...imageRef(null, rect, u[1], cs.backgroundSize === "contain" ? "FIT" : "FILL") });
       }
     }
     const style = { fills, stroke: border(cs), radius: radius(cs, rect.width, rect.height), shadows: shadows(cs.boxShadow), clip: cs.overflow !== "visible" || undefined };
@@ -243,10 +283,27 @@ export async function capturePage(opts) {
     if (tag === "IMG" || tag === "VIDEO" || tag === "CANVAS" || tag === "PICTURE") {
       const img = tag === "PICTURE" ? el.querySelector("img") : el;
       if (img && img.currentSrc && /\.svg(\?|$)/i.test(img.currentSrc)) {
-        try { const r = await fetch(img.currentSrc); if (r.ok) { counts.svgs++; return { ...base, k: "svg", svg: (await r.text()).replace(/<\?xml[^>]*>/, "") }; } } catch { /* fall through */ }
+        const out = { ...base, k: "frame", ...style, fills: [...fills] };
+        const srcUrl = img.currentSrc;
+        const fit = fitOf(cs.objectFit);
+        pending.push((async () => {
+          try {
+            const r = await fetch(srcUrl);
+            if (r.ok) {
+              counts.svgs++;
+              out.k = "svg"; out.svg = (await r.text()).replace(/<\?xml[^>]*>/, "");
+              delete out.fills; delete out.stroke; delete out.radius; delete out.shadows; delete out.clip;
+              return;
+            }
+          } catch { /* fall through */ }
+          counts.images++;
+          const ref = imageRef(img.tagName === "IMG" ? img : null, rect, srcUrl, fit);
+          out.fills.push({ t: "image", ...ref });
+        })());
+        return out;
       }
       counts.images++;
-      const ref = await imageRef(img && img.tagName === "IMG" ? img : null, rect, img && img.currentSrc, fitOf(cs.objectFit));
+      const ref = imageRef(img && img.tagName === "IMG" ? img : null, rect, img && img.currentSrc, fitOf(cs.objectFit));
       return { ...base, k: "frame", ...style, fills: [...fills, { t: "image", ...ref }] };
     }
 
@@ -283,7 +340,7 @@ export async function capturePage(opts) {
     // container
     const kids = [];
     for (const c of el.childNodes) {
-      if (c.nodeType === Node.ELEMENT_NODE) { const k = await node(c, rect, depth + 1); if (Array.isArray(k)) kids.push(...k); else if (k) kids.push(k); }
+      if (c.nodeType === Node.ELEMENT_NODE) { const k = node(c, rect, depth + 1); if (Array.isArray(k)) kids.push(...k); else if (k) kids.push(k); }
       else if (c.nodeType === Node.TEXT_NODE && clean(c.textContent)) {
         const range = document.createRange(); range.selectNode(c); const tr = range.getBoundingClientRect();
         if (tr.width > 0 && tr.height > 0) {
@@ -306,7 +363,11 @@ export async function capturePage(opts) {
   };
 
   const top = rootEl.getBoundingClientRect();
-  let tree = await node(rootEl, { left: top.left, top: top.top }, 0);
+  let tree = node(rootEl, { left: top.left, top: top.top }, 0);
+  while (pending.length) {
+    const batch = pending.splice(0, pending.length);
+    await Promise.all(batch);
+  }
   if (Array.isArray(tree)) tree = { k: "frame", name: "group", x: 0, y: 0, w: Math.max(...tree.map((k) => k.x + k.w)), h: Math.max(...tree.map((k) => k.y + k.h)), fills: [], children: tree };
   if (!tree) return { error: "nothing visible to capture" };
   tree.x = 0; tree.y = 0;
@@ -315,9 +376,22 @@ export async function capturePage(opts) {
   if (rootEl === document.body) {
     tree.name = document.title || "page";
     // the page background lives on <html>/<body>; make sure the root frame paints it
-    if (!tree.fills || !tree.fills.length) { const b = color(getComputedStyle(document.documentElement).backgroundColor) || color(getComputedStyle(document.body).backgroundColor); tree.fills = [b ? { t: "solid", ...b } : { t: "solid", c: "#ffffff", a: 1 }]; }
+    if (!tree.fills || !tree.fills.length) { const b = color(gcs(document.documentElement).backgroundColor) || color(gcs(document.body).backgroundColor); tree.fills = [b ? { t: "solid", ...b } : { t: "solid", c: "#ffffff", a: 1 }]; }
     tree.h = r1(Math.max(tree.h, document.documentElement.scrollHeight));
     tree.clip = true;
   }
   return { tree, images, counts, warnings, rect: { x: top.left + scrollX, y: top.top + scrollY, w: top.width, h: tree.h }, title: document.title };
+}
+
+// Runs in the SOURCE page before capturePage. Lazy images and scroll-triggered content only exist when
+// the page is taller than the viewport; a page that fits, with its images decoded, has nothing to wait for.
+export async function settlePage(opts) {
+  const H = document.documentElement.scrollHeight;
+  if (document.fonts && document.fonts.ready) await document.fonts.ready;
+  const pending = () => [...document.images].some((i) => !i.complete);
+  if ((opts && opts.skipScroll && !pending()) || (H <= innerHeight && !pending())) return H;
+  for (let y = 0; y < H; y += innerHeight) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 80)); }
+  scrollTo(0, 0);
+  await new Promise((r) => setTimeout(r, 400));
+  return H;
 }

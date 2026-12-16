@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { TOOLS } from "../src/tools.js";
 import { installScript, callScript, VERSION } from "../src/runtime.js";
+import { PERF_REGISTRY_GUARD } from "../src/files.js";
 
 let n = 0; const ok = (m) => { n++; console.log("ok", n, m); };
 const names = TOOLS.map((t) => t.name);
@@ -15,8 +16,14 @@ for (const t of TOOLS) {
 }
 ok("every tool has a description, a handler and declared required properties");
 new Function("return " + installScript()); ok("page runtime parses (version " + VERSION + ")");
+new Function(PERF_REGISTRY_GUARD); ok("perf registry guard parses");
 new Function("return " + callScript("plugin", "get_metadata", {})); new Function("return " + callScript("extra", "tokens", ["css", null]));
+new Function("return " + callScript("extra", "evalFast", ["return 1", null]));
+new Function("return " + callScript("extra", "buildFromDomBatch", [[], {}]));
 ok("call scripts parse");
+assert.ok(names.includes("code_to_figma_batch"), "code_to_figma_batch tool registered");
+assert.ok("trackChanges" in TOOLS.find((t) => t.name === "execute_code").props, "execute_code.trackChanges registered");
+ok("batch and fast-eval tools present");
 
 const p = spawn(new URL("../bin/figma-slimium", import.meta.url).pathname, [], { stdio: ["pipe", "pipe", "inherit"] });
 const replies = new Map(); let buf = "";

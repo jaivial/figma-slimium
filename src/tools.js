@@ -3,7 +3,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve, relative, isAbsolute, extname } from "node:path";
 import { tmpdir, homedir } from "node:os";
-import { capturePage } from "./capture.js";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 const S = (description, extra = {}) => ({ type: "string", description, ...extra });
@@ -141,8 +140,7 @@ export const TOOLS = [
     run: async (a, ctx) => {
       const url = /^https?:\/\//.test(a.url) ? a.url : "https://www.figma.com/design/" + a.url.trim();
       if (!/figma\.com\/(design|file|board|proto)\//.test(url)) throw new Error("not a figma.com file URL: " + url);
-      const opened = await ctx.slim.tool("open", { url, background: true, wait: "load" });
-      const tab = opened.id || opened.tab || opened.target;
+      const tab = await ctx.files.openTab(url);
       if (!tab) throw new Error("the browser did not report the new tab");
       await ctx.files.install(tab, 90000);
       if (a.select !== false) ctx.files.selected = tab;
@@ -512,52 +510,27 @@ export const TOOLS = [
       waitMs: N("Extra settle time after load for fonts/animations (default 1000)"),
       verify: B("Diff the new frame against the source render (default true)"),
       outputDir: S("Optional relative directory for source.png / figma.png / diff.png of the verification (must not exist)"),
+      beforeCapture: S("Optional JS snippet evaluated in the source page right before DOM capture"),
+      skipSvgMarkup: S("Optional regex matched against SVG data-name to omit XML markup while keeping computed color"),
+      reuseTab: B("Reuse a single background capture tab across calls (default true)"),
+      reuseDocument: B("Swap document.body in place when consecutive local HTML files share an identical <head> (default true)"),
+      captureOnly: B("Return the captured DOM IR without building in Figma (default false)"),
+      postCode: S("Optional async JS function body (figma, root, extras) run inside Figma in the same call after building"),
+      removeId: S("Optional existing node ID to remove inside Figma in the same call after building"),
+      refreshTokens: B("Force refresh of cached local variables and text styles before building (default false)"),
     },
     run: async (a, ctx) => {
-      const figTab = await ctx.files.resolve(a.file);
       const width = Math.round(a.width || 1440), height = Math.round(a.height || 900);
       const dir = a.outputDir ? outPath(a.outputDir) : null;
-      let url = a.url, tmp = null;
-      if (!url && a.htmlFile) {
-        // open the file where it is, so its relative images, styles and fonts resolve
-        const full = resolve(process.cwd(), a.htmlFile);
-        if (!existsSync(full)) throw new Error("no such file: " + full);
-        url = "file://" + full;
+      const figTab = a.captureOnly ? null : await ctx.files.resolve(a.file);
+      const { cap, sourceB64 } = await ctx.capture.capture(a);
+      if (a.captureOnly) {
+        return { tree: cap.tree, images: cap.images, counts: cap.counts, warnings: cap.warnings, rect: cap.rect, title: cap.title, sourceB64 };
       }
-      if (!url) {
-        let html = a.html;
-        if (!html) throw new Error("pass url, html or htmlFile");
-        if (!/<html|<!doctype/i.test(html)) html = "<!doctype html><html><head><meta charset=utf-8><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0}</style></head><body>" + html + "</body></html>";
-        tmp = mkdtempSync(join(tmpdir(), "fsl-c2f-"));
-        writeFileSync(join(tmp, "source.html"), html);
-        url = "file://" + join(tmp, "source.html");
-      }
-      const opened = await ctx.slim.tool("open", { url, background: true, wait: "load" });
-      const src = opened.id || opened.tab || opened.target;
-      if (!src) throw new Error("the browser did not report the source tab");
-      let cap, sourceB64 = null;
-      const shot = async (r) => {
-        const out = await ctx.slim.tool("slim_cdp", { tab: src, method: "Page.captureScreenshot", params: { format: "png", captureBeyondViewport: true, clip: { x: r.x, y: r.y, width: Math.max(1, r.w), height: Math.max(1, r.h), scale: 1 } } });
-        const res = out.result || out;
-        return res.data;
-      };
-      try {
-        await ctx.slim.tool("slim_cdp", { tab: src, method: "Emulation.setDeviceMetricsOverride", params: { width, height, deviceScaleFactor: 1, mobile: width < 600 } });
-        await new Promise((r) => setTimeout(r, a.waitMs >= 0 ? a.waitMs : 1000));
-        // scroll through once so lazy images load, then back to the top
-        await ctx.slim.eval(src, "(async () => { const H = document.documentElement.scrollHeight; for (let y = 0; y < H; y += innerHeight) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 80)); } scrollTo(0, 0); await new Promise((r) => setTimeout(r, 400)); return H; })()", 120000);
-        cap = await ctx.slim.eval(src, "(" + capturePage.toString() + ")(" + JSON.stringify({ selector: a.selector || null, maxNodes: a.maxNodes || 1500, autoLayout: a.autoLayout || "auto" }) + ")", 180000);
-        if (!cap || cap.error) throw new Error((cap && cap.error) || "capture failed");
-        // images the page would not hand over (cross-origin): take them from the browser's own render
-        for (const [ref, img] of Object.entries(cap.images)) {
-          if (img.clip) { try { cap.images[ref] = { b64: await shot(img.clip) }; } catch (e) { cap.images[ref] = {}; } }
-        }
-        if (a.verify !== false) sourceB64 = await shot(cap.rect);
-      } finally {
-        await ctx.slim.tool("close", { id: src }).catch(() => {});
-        if (tmp) rmSync(tmp, { recursive: true, force: true });
-      }
-      const built = await ctx.files.extra(figTab, "buildFromDom", [cap.tree, cap.images, { name: a.name, parentId: a.parentId, position: a.position, useTokens: a.useTokens !== false }], 300000);
+      const built = await ctx.files.extra(figTab, "buildFromDom", [cap.tree, cap.images, {
+        name: a.name, parentId: a.parentId, position: a.position, useTokens: a.useTokens !== false,
+        postCode: a.postCode || null, removeId: a.removeId || null, refreshTokens: !!a.refreshTokens,
+      }], 300000);
       const out = { ...built, source: { url: a.url || (a.htmlFile ? a.htmlFile : "html"), width, title: cap.title }, captured: cap.counts };
       if (a.verify !== false && sourceB64) {
         try {
@@ -572,6 +545,83 @@ export const TOOLS = [
         } catch (err) { out.verify = { error: err.message }; }
       }
       return out;
+    },
+  },
+  {
+    name: "code_to_figma_batch",
+    description: "NEW. Pipelined batch code_to_figma: captures the next batch of screens in a reusable capture tab while Figma builds the current batch, avoiding per-frame open/close and round-trip overhead. Supports optional postCode (runs per built frame) or buildCode (custom Figma batch builder receiving (figma, items, extras)).",
+    props: {
+      file: FILE,
+      items: A("Array of {url?|html?|htmlFile?, selector?, width?, height?, name?, parentId?, position?, removeId?, meta?, autoLayout?, useTokens?, maxNodes?, waitMs?, beforeCapture?, skipSvgMarkup?, reuseDocument?}", { type: "object" }),
+      batchSize: N("Frames sent per Figma call (default 4)"),
+      selector: S("Default CSS selector"),
+      autoLayout: S("Default autoLayout ('auto' or 'off')", { enum: ["auto", "off"] }),
+      useTokens: B("Default useTokens (default true)"),
+      maxNodes: N("Default maxNodes (default 1500)"),
+      waitMs: N("Default waitMs (default 0)"),
+      beforeCapture: S("Default JS snippet evaluated in the source page before capture"),
+      skipSvgMarkup: S("Default regex on SVG data-name to omit XML markup"),
+      reuseDocument: B("Swap document.body in place for identical local HTML <head> (default true)"),
+      postCode: S("Optional async JS body (figma, root, item, extras) run per built frame"),
+      buildCode: S("Optional custom async JS body (figma, items, extras) that builds a whole batch in Figma"),
+      refreshTokens: B("Refresh cached local variables/styles on the first batch (default false)"),
+    },
+    required: ["items"],
+    run: async (a, ctx) => {
+      const figTab = await ctx.files.resolve(a.file);
+      const batchSize = Math.max(1, Math.min(32, Math.round(a.batchSize || 4)));
+      const chunks = [];
+      for (let i = 0; i < a.items.length; i += batchSize) chunks.push(a.items.slice(i, i + batchSize));
+      const captureChunk = async (chunk) => {
+        const out = [];
+        for (const it of chunk) {
+          const capArgs = {
+            url: it.url, html: it.html, htmlFile: it.htmlFile,
+            selector: it.selector !== undefined ? it.selector : a.selector,
+            width: it.width, height: it.height,
+            autoLayout: it.autoLayout || a.autoLayout || "auto",
+            maxNodes: it.maxNodes || a.maxNodes || 1500,
+            waitMs: it.waitMs !== undefined ? it.waitMs : (a.waitMs !== undefined ? a.waitMs : 0),
+            beforeCapture: it.beforeCapture !== undefined ? it.beforeCapture : a.beforeCapture,
+            skipSvgMarkup: it.skipSvgMarkup !== undefined ? it.skipSvgMarkup : a.skipSvgMarkup,
+            reuseDocument: it.reuseDocument !== undefined ? it.reuseDocument : a.reuseDocument,
+            verify: false,
+          };
+          const t0 = Date.now();
+          const { cap } = await ctx.capture.capture(capArgs);
+          out.push({
+            tree: cap.tree,
+            images: cap.images,
+            captureMs: Date.now() - t0,
+            captured: cap.counts,
+            meta: it.meta || null,
+            options: {
+              name: it.name,
+              parentId: it.parentId,
+              position: it.position,
+              useTokens: it.useTokens !== undefined ? it.useTokens : (a.useTokens !== false),
+              removeId: it.removeId || null,
+              refreshTokens: false,
+            },
+          });
+        }
+        return out;
+      };
+
+      const results = [];
+      let nextCapture = chunks.length ? captureChunk(chunks[0]) : null;
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const captured = await nextCapture;
+        nextCapture = ci + 1 < chunks.length ? captureChunk(chunks[ci + 1]) : null;
+        if (ci === 0 && a.refreshTokens && captured.length) captured[0].options.refreshTokens = true;
+        const batchOut = await ctx.files.extra(figTab, "buildFromDomBatch", [captured, {
+          postCode: a.postCode || null,
+          buildCode: a.buildCode || null,
+        }], 300000);
+        if (Array.isArray(batchOut)) results.push(...batchOut);
+        else results.push(batchOut);
+      }
+      return { count: results.length, results };
     },
   },
 
@@ -667,12 +717,16 @@ export const TOOLS = [
   {
     name: "execute_code",
     description: "Run JavaScript against the Figma Plugin API in the open file and return its result. The code is the body of an async function with `figma` in scope: use `await`, and `return` a JSON-serialisable value. Helpers in scope: snap(v, g=8), round2(v), boundsOf(n), loadFonts(...nodes), layoutInfo(f). Every response carries a changed manifest (created/removed nodes); on error it names the failing user-code line. Set rollback=true to delete the nodes a failed run created. Load fonts before editing text; use figma.getNodeByIdAsync and page.loadAsync().",
-    props: { file: FILE, code: S("Async function body"), rollback: B("On error, delete every node the run created (best effort)"), timeout_ms: N("Per-call timeout in ms (default 30000, max 300000)") },
+    props: { file: FILE, code: S("Async function body"), rollback: B("On error, delete every node the run created (best effort)"), timeout_ms: N("Per-call timeout in ms (default 30000, max 300000)"), trackChanges: B("Track created/removed nodes on the current page (default true; set false to skip the full-page scan on large files)") },
     required: ["code"],
     run: async (a, ctx) => {
+      const t = Math.min(300000, a.timeout_ms > 0 ? a.timeout_ms : 30000);
+      if (a.trackChanges === false && !a.rollback) {
+        const result = await ctx.files.extra(a.file, "evalFast", [a.code, null], t + 5000);
+        return { result, changed: { skipped: "disabled" } };
+      }
       const params = { code: a.code };
       if (a.rollback) params.rollback = true;
-      const t = Math.min(300000, a.timeout_ms > 0 ? a.timeout_ms : 30000);
       if (a.timeout_ms > 0) params.timeout_ms = t;
       return ctx.files.plugin(a.file, "execute_code", [], params, t + 5000);
     },

@@ -36,7 +36,68 @@ export function pageExtras(figma) {
     return n;
   };
 
-  return {
+  // Per-tab caches shared across buildFromDom calls (fonts never disappear mid-session;
+  // variables/styles refresh after 60s or on invalidateCache / refreshTokens).
+  let availFontsPromise = null;
+  const loadedFonts = new Set();
+  const fontResolveCache = new Map();
+  let tokenCache = null;
+
+  const getAvailFonts = () => {
+    if (!availFontsPromise) {
+      availFontsPromise = figma.listAvailableFontsAsync().then((list) => {
+        const avail = new Map();
+        for (const f of list) {
+          const k = f.fontName.family.toLowerCase();
+          if (!avail.has(k)) avail.set(k, { family: f.fontName.family, styles: new Set() });
+          avail.get(k).styles.add(f.fontName.style);
+        }
+        return avail;
+      }).catch((e) => { availFontsPromise = null; throw e; });
+    }
+    return availFontsPromise;
+  };
+
+  const getTokens = async (refresh) => {
+    const now = Date.now();
+    if (!refresh && tokenCache && now - tokenCache.ts < 60000) return tokenCache;
+    const colorVars = new Map();
+    const textStyles = [];
+    const textStyleMap = new Map();
+    const boundPaints = new Map();
+    const cols = await figma.variables.getLocalVariableCollectionsAsync();
+    const colById = new Map(cols.map((c) => [c.id, c]));
+    for (const v of await figma.variables.getLocalVariablesAsync("COLOR")) {
+      const col = colById.get(v.variableCollectionId);
+      const val = col && v.valuesByMode[col.defaultModeId];
+      if (val && val.r !== undefined) {
+        const h = "#" + [val.r, val.g, val.b].map((x) => Math.round(x * 255).toString(16).padStart(2, "0")).join("");
+        if (!colorVars.has(h)) colorVars.set(h, v);
+      }
+    }
+    for (const s of await figma.getLocalTextStylesAsync()) {
+      textStyles.push(s);
+      const k = s.fontName.family + "|" + s.fontName.style + "|" + Math.round(s.fontSize * 100);
+      if (!textStyleMap.has(k)) textStyleMap.set(k, s);
+    }
+    tokenCache = { ts: now, colorVars, textStyles, textStyleMap, boundPaints };
+    return tokenCache;
+  };
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const compiledCodeCache = new Map();
+  const compileAsync = (sig, code) => {
+    const key = sig + "\0" + code;
+    let fn = compiledCodeCache.get(key);
+    if (!fn) {
+      if (compiledCodeCache.size > 16) compiledCodeCache.clear();
+      fn = new AsyncFunction(...sig.split(","), code);
+      compiledCodeCache.set(key, fn);
+    }
+    return fn;
+  };
+
+  const api = {
     async pages() {
       return figma.root.children.map((p) => ({ id: p.id, name: p.name, current: p === figma.currentPage }));
     },
@@ -267,6 +328,50 @@ export function pageExtras(figma) {
       return { id: n.id, name: n.name, properties: Object.fromEntries(Object.entries(defs).map(([k, v]) => [k, v.value])) };
     },
 
+    invalidateCache() {
+      tokenCache = null;
+      return { ok: true };
+    },
+
+    async evalFast(code, arg) {
+      const fn = new AsyncFunction("figma", "arg", "extras", code);
+      const result = await fn(figma, arg, api);
+      try {
+        return result === undefined ? null : JSON.parse(JSON.stringify(result));
+      } catch {
+        return String(result);
+      }
+    },
+
+    async buildFromDomBatch(items, opts) {
+      opts = opts || {};
+      if (opts.buildCode) {
+        const fn = compileAsync("figma,items,extras", opts.buildCode);
+        const result = await fn(figma, items, api);
+        try {
+          return result === undefined ? null : JSON.parse(JSON.stringify(result));
+        } catch {
+          return String(result);
+        }
+      }
+      const postFn = opts.postCode ? compileAsync("figma,root,item,extras", opts.postCode) : null;
+      const results = [];
+      for (const it of items) {
+        const built = await api.buildFromDom(it.tree, it.images, it.options);
+        let post = null;
+        if (postFn) {
+          const root = await figma.getNodeByIdAsync(built.rootId);
+          post = await postFn(figma, root, it, api);
+        }
+        if (it.options && it.options.removeId) {
+          const old = await figma.getNodeByIdAsync(it.options.removeId);
+          if (old && old.id !== built.rootId) old.remove();
+        }
+        results.push(post !== null && post !== undefined ? { ...built, post } : built);
+      }
+      return results;
+    },
+
     // code_to_figma: build the captured DOM tree (src/capture.js) as Figma nodes.
     async buildFromDom(tree, images, o) {
       o = o || {};
@@ -274,14 +379,8 @@ export function pageExtras(figma) {
       const rgb = (c) => { const h = c.replace("#", ""); return { r: parseInt(h.slice(0, 2), 16) / 255, g: parseInt(h.slice(2, 4), 16) / 255, b: parseInt(h.slice(4, 6), 16) / 255 }; };
 
       // fonts: the real family/style when Figma has it, else Inter (reported)
-      const avail = new Map();
-      for (const f of await figma.listAvailableFontsAsync()) {
-        const k = f.fontName.family.toLowerCase();
-        if (!avail.has(k)) avail.set(k, { family: f.fontName.family, styles: new Set() });
-        avail.get(k).styles.add(f.fontName.style);
-      }
+      const avail = await getAvailFonts();
       const WEIGHTS = { 100: ["Thin", "Hairline"], 200: ["ExtraLight", "Extra Light", "UltraLight"], 300: ["Light"], 400: ["Regular", "Normal", "Book", "Roman"], 500: ["Medium"], 600: ["SemiBold", "Semi Bold", "DemiBold", "Demi Bold"], 700: ["Bold"], 800: ["ExtraBold", "Extra Bold", "UltraBold", "Heavy"], 900: ["Black", "Heavy"] };
-      const loaded = new Set(), fontCache = new Map();
       // web font files often register a family per face ("SourceSansProBold", "Flux-Regular"):
       // read weight/italic out of the name and look the real family up ("Source Sans Pro")
       const SUFFIX = /[-_ ]?(Thin|Hairline|ExtraLight|UltraLight|Light|Regular|Normal|Book|Roman|Medium|SemiBold|DemiBold|Bold|ExtraBold|UltraBold|Heavy|Black)?[-_ ]?(Italic|Oblique)?$/i;
@@ -297,53 +396,66 @@ export function pageExtras(figma) {
       };
       const fontFor = async (family, weight, italic, generic) => {
         const key = family + "|" + weight + "|" + italic + "|" + generic;
-        if (fontCache.has(key)) return fontCache.get(key);
-        const v = variantsOf(family);
-        if (v.w && weight === 400) weight = v.w;
-        if (v.it) italic = true;
-        const pick = (fam) => {
-          const e = avail.get(String(fam).toLowerCase()); if (!e) return null;
-          const w = Math.min(900, Math.max(100, Math.round(weight / 100) * 100));
-          const order = [w, w + 100, w - 100, w + 200, w - 200, 400, 700].filter((x) => x >= 100 && x <= 900);
-          for (const ww of order) for (const base of WEIGHTS[ww]) {
-            const cands = italic ? [base + " Italic", base === "Regular" ? "Italic" : null] : [base];
-            for (const st of cands) if (st && e.styles.has(st)) return { family: e.family, style: st };
+        let entry = fontResolveCache.get(key);
+        if (!entry) {
+          const v = variantsOf(family);
+          let rw = weight, ri = italic;
+          if (v.w && rw === 400) rw = v.w;
+          if (v.it) ri = true;
+          const pick = (fam) => {
+            const e = avail.get(String(fam).toLowerCase()); if (!e) return null;
+            const w = Math.min(900, Math.max(100, Math.round(rw / 100) * 100));
+            const order = [w, w + 100, w - 100, w + 200, w - 200, 400, 700].filter((x) => x >= 100 && x <= 900);
+            for (const ww of order) for (const base of WEIGHTS[ww]) {
+              const cands = ri ? [base + " Italic", base === "Regular" ? "Italic" : null] : [base];
+              for (const st of cands) if (st && e.styles.has(st)) return { family: e.family, style: st };
+            }
+            return e.styles.has("Regular") ? { family: e.family, style: "Regular" } : { family: e.family, style: [...e.styles][0] };
+          };
+          let f = null, sub = null;
+          for (const name of v.names) { f = pick(name); if (f) break; }
+          if (!f) {
+            for (const name of GENERIC_FALLBACK[generic] || GENERIC_FALLBACK["sans-serif"]) { f = pick(name); if (f) break; }
+            if (!f) f = pick("Inter") || { family: "Inter", style: "Regular" };
+            sub = f.family;
           }
-          return e.styles.has("Regular") ? { family: e.family, style: "Regular" } : { family: e.family, style: [...e.styles][0] };
-        };
-        let f = null;
-        for (const name of v.names) { f = pick(name); if (f) break; }
-        if (!f) {
-          for (const name of GENERIC_FALLBACK[generic] || GENERIC_FALLBACK["sans-serif"]) { f = pick(name); if (f) break; }
-          if (!f) f = pick("Inter") || { family: "Inter", style: "Regular" };
-          report.fontsSubstituted[family] = f.family;
+          entry = { font: f, sub };
+          fontResolveCache.set(key, entry);
         }
+        if (entry.sub) report.fontsSubstituted[family] = entry.sub;
+        const f = entry.font;
         const k = f.family + "|" + f.style;
-        if (!loaded.has(k)) { await figma.loadFontAsync(f); loaded.add(k); }
-        fontCache.set(key, f);
+        if (!loadedFonts.has(k)) { await figma.loadFontAsync(f); loadedFonts.add(k); }
         return f;
       };
 
       // optional: bind colors to local color variables and texts to text styles
-      const colorVars = new Map(); const textStyles = [];
+      let colorVars = null, textStyleMap = null, boundPaints = null;
       if (o.useTokens !== false) {
         try {
-          for (const v of await figma.variables.getLocalVariablesAsync("COLOR")) {
-            const col = await figma.variables.getVariableCollectionByIdAsync(v.variableCollectionId);
-            const val = col && v.valuesByMode[col.defaultModeId];
-            if (val && val.r !== undefined) {
-              const h = "#" + [val.r, val.g, val.b].map((x) => Math.round(x * 255).toString(16).padStart(2, "0")).join("");
-              if (!colorVars.has(h)) colorVars.set(h, v);
-            }
-          }
-          for (const s of await figma.getLocalTextStylesAsync()) textStyles.push(s);
+          const tok = await getTokens(!!o.refreshTokens);
+          colorVars = tok.colorVars;
+          textStyleMap = tok.textStyleMap;
+          boundPaints = tok.boundPaints;
         } catch (e) { report.warnings.push("tokens: " + e.message); }
       }
       const solid = (c, a) => {
-        let p = { type: "SOLID", color: rgb(c), opacity: a === undefined ? 1 : a };
-        const v = colorVars.get(c.toLowerCase());
-        if (v) { p = figma.variables.setBoundVariableForPaint(p, "color", v); report.tokensBound++; }
-        return p;
+        const op = a === undefined ? 1 : a;
+        const low = c.toLowerCase();
+        if (colorVars) {
+          const v = colorVars.get(low);
+          if (v) {
+            const pk = low + "|" + op;
+            let bp = boundPaints.get(pk);
+            if (!bp) {
+              bp = figma.variables.setBoundVariableForPaint({ type: "SOLID", color: rgb(low), opacity: op }, "color", v);
+              boundPaints.set(pk, bp);
+            }
+            report.tokensBound++;
+            return bp;
+          }
+        }
+        return { type: "SOLID", color: rgb(low), opacity: op };
       };
       const gradientPaint = (g, w, h) => {
         // CSS: angle 0 = towards the top, clockwise; the gradient line spans |w sin| + |h cos| through the centre.
@@ -376,17 +488,20 @@ export function pageExtras(figma) {
       const paints = (fills, w, h) => (fills || []).map((f) => f.t === "solid" ? solid(f.c, f.a) : f.t === "linear" ? gradientPaint(f, w, h) : f.t === "image" ? imagePaint(f) : null).filter(Boolean);
 
       const applyBox = (n, d) => {
-        n.fills = paints(d.fills, d.w, d.h);
+        if (d.fills && d.fills.length) n.fills = paints(d.fills, d.w, d.h);
         if (d.stroke) {
           n.strokes = [solid(d.stroke.c, d.stroke.a)];
-          n.strokeAlign = "INSIDE";
           if (d.stroke.sides && "strokeTopWeight" in n) { [n.strokeTopWeight, n.strokeRightWeight, n.strokeBottomWeight, n.strokeLeftWeight] = d.stroke.sides; }
-          else n.strokeWeight = d.stroke.w;
+          else if (d.stroke.w !== 1) n.strokeWeight = d.stroke.w;
         }
-        if (d.radius && "topLeftRadius" in n) [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius] = d.radius;
+        if (d.radius && "topLeftRadius" in n) {
+          const r = d.radius;
+          if (r[0] === r[1] && r[0] === r[2] && r[0] === r[3]) { if (r[0]) n.cornerRadius = r[0]; }
+          else { if (r[0]) n.topLeftRadius = r[0]; if (r[1]) n.topRightRadius = r[1]; if (r[2]) n.bottomRightRadius = r[2]; if (r[3]) n.bottomLeftRadius = r[3]; }
+        }
         if (d.shadows && d.shadows.length) n.effects = d.shadows.map((s) => ({ type: s.inset ? "INNER_SHADOW" : "DROP_SHADOW", color: { ...rgb(s.c), a: s.a }, offset: { x: s.x, y: s.y }, radius: s.blur, spread: s.spread, visible: true, blendMode: "NORMAL" }));
-        if (d.opacity !== undefined) n.opacity = d.opacity;
-        if ("clipsContent" in n) n.clipsContent = !!d.clip;
+        if (d.opacity !== undefined && d.opacity !== 1) n.opacity = d.opacity;
+        if (d.clip && "clipsContent" in n) n.clipsContent = true;
       };
 
       const buildText = async (d) => {
@@ -395,77 +510,121 @@ export function pageExtras(figma) {
         const first = await fontFor(segs[0].family, segs[0].weight, segs[0].italic, segs[0].generic);
         t.fontName = first;
         t.characters = d.text.chars;
-        for (const g of segs) {
-          if (g.e <= g.s) continue;
-          t.setRangeFontName(g.s, g.e, await fontFor(g.family, g.weight, g.italic, g.generic));
-          t.setRangeFontSize(g.s, g.e, Math.max(1, g.size));
-          t.setRangeFills(g.s, g.e, [solid(g.color.c, g.color.a)]);
-          if (g.lh) t.setRangeLineHeight(g.s, g.e, { unit: "PIXELS", value: g.lh });
-          if (g.ls) t.setRangeLetterSpacing(g.s, g.e, { unit: "PIXELS", value: g.ls });
-          if (g.deco) t.setRangeTextDecoration(g.s, g.e, g.deco);
+        if (segs.length === 1 && segs[0].s === 0 && segs[0].e === d.text.chars.length) {
+          const g = segs[0];
+          t.fontSize = Math.max(1, g.size);
+          t.fills = [solid(g.color.c, g.color.a)];
+          if (g.lh) t.lineHeight = { unit: "PIXELS", value: g.lh };
+          if (g.ls) t.letterSpacing = { unit: "PIXELS", value: g.ls };
+          if (g.deco) t.textDecoration = g.deco;
+        } else {
+          for (const g of segs) {
+            if (g.e <= g.s) continue;
+            t.setRangeFontName(g.s, g.e, await fontFor(g.family, g.weight, g.italic, g.generic));
+            t.setRangeFontSize(g.s, g.e, Math.max(1, g.size));
+            t.setRangeFills(g.s, g.e, [solid(g.color.c, g.color.a)]);
+            if (g.lh) t.setRangeLineHeight(g.s, g.e, { unit: "PIXELS", value: g.lh });
+            if (g.ls) t.setRangeLetterSpacing(g.s, g.e, { unit: "PIXELS", value: g.ls });
+            if (g.deco) t.setRangeTextDecoration(g.s, g.e, g.deco);
+          }
         }
-        t.textAlignHorizontal = d.text.align || "LEFT";
+        if (d.text.align && d.text.align !== "LEFT") t.textAlignHorizontal = d.text.align;
         if (d.text.single) {
-          t.textAutoResize = "WIDTH_AND_HEIGHT";
           const extra = d.w - t.width; // keep the visual anchor of centred / right-aligned text
           d.x += d.text.align === "CENTER" ? extra / 2 : d.text.align === "RIGHT" ? extra : 0;
           d.y += (d.h - t.height) / 2;
-        } else { t.textAutoResize = "HEIGHT"; t.resize(Math.max(1, d.w + 1), Math.max(1, d.h)); }
+        } else { t.textAutoResize = "HEIGHT"; t.resizeWithoutConstraints(Math.max(1, d.w + 1), Math.max(1, d.h)); }
         // a whole-node text style that matches exactly
-        if (segs.length === 1 && textStyles.length) {
-          const g = segs[0], f = t.fontName;
-          const st = textStyles.find((s) => s.fontName.family === f.family && s.fontName.style === f.style && Math.abs(s.fontSize - g.size) < 0.01);
-          if (st) { try { await t.setTextStyleIdAsync(st.id); report.stylesBound++; } catch { /* keep raw */ } }
+        if (segs.length === 1 && textStyleMap && textStyleMap.size) {
+          const g = segs[0];
+          const st = textStyleMap.get(first.family + "|" + first.style + "|" + Math.round(g.size * 100));
+          if (st) {
+            try { t.textStyleId = st.id; report.stylesBound++; }
+            catch { try { await t.setTextStyleIdAsync(st.id); report.stylesBound++; } catch { /* keep raw */ } }
+          }
         }
         report.texts++;
         return t;
       };
 
-      const build = async (d, parent, parentAuto) => {
+      const parent = o.parentId ? await node(o.parentId) : figma.currentPage;
+      const scratch = figma.createFrame();
+      parent.appendChild(scratch);
+      scratch.x = -50000; scratch.y = -50000; scratch.fills = []; scratch.clipsContent = false;
+      const tplFrame = figma.createFrame();
+      scratch.appendChild(tplFrame);
+      tplFrame.fills = []; tplFrame.clipsContent = false;
+
+      const build = async (d, par, parentAuto) => {
         let n;
         if (d.k === "text") n = await buildText(d);
         else if (d.k === "svg") {
-          try { n = figma.createNodeFromSvg(d.svg); n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.svgs++; }
-          catch (e) { n = figma.createFrame(); n.fills = []; n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.warnings.push("svg " + d.name + ": " + e.message); }
+          if (d.svg) {
+            try { n = figma.createNodeFromSvg(d.svg); n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.svgs++; }
+            catch (e) { n = tplFrame.clone(); n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h)); report.warnings.push("svg " + d.name + ": " + e.message); }
+          } else {
+            n = tplFrame.clone(); n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h));
+          }
         } else {
-          n = figma.createFrame();
-          n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+          n = tplFrame.clone();
+          n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h));
           applyBox(n, d);
         }
-        n.name = d.name || n.name;
-        parent.appendChild(n);
+        if (d.name) n.name = d.name;
+        par.appendChild(n);
         report.created++;
         if (parentAuto && d.abs) n.layoutPositioning = "ABSOLUTE";
-        if (!parentAuto || d.abs) { n.x = d.x; n.y = d.y; }
+        if (!parentAuto || d.abs) { if (d.x || d.abs) n.x = d.x || 0; if (d.y || d.abs) n.y = d.y || 0; }
         if (d.k === "frame") {
           const L = d.layout;
           if (L) {
             n.layoutMode = L.dir === "v" ? "VERTICAL" : "HORIZONTAL";
             n.primaryAxisSizingMode = "FIXED"; n.counterAxisSizingMode = "FIXED";
-            n.itemSpacing = L.gap;
-            [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft] = L.pad;
-            n.primaryAxisAlignItems = { start: "MIN", center: "CENTER", end: "MAX", "space-between": "SPACE_BETWEEN" }[L.main] || "MIN";
-            n.counterAxisAlignItems = { start: "MIN", center: "CENTER", end: "MAX", baseline: "BASELINE" }[L.counter] || "MIN";
-            if (L.wrap) { n.layoutWrap = "WRAP"; n.counterAxisSpacing = L.counterGap; }
-            n.resize(Math.max(0.01, d.w), Math.max(0.01, d.h));
+            if (L.gap) n.itemSpacing = L.gap;
+            if (L.pad[0]) n.paddingTop = L.pad[0];
+            if (L.pad[1]) n.paddingRight = L.pad[1];
+            if (L.pad[2]) n.paddingBottom = L.pad[2];
+            if (L.pad[3]) n.paddingLeft = L.pad[3];
+            const pa = { start: "MIN", center: "CENTER", end: "MAX", "space-between": "SPACE_BETWEEN" }[L.main] || "MIN";
+            const ca = { start: "MIN", center: "CENTER", end: "MAX", baseline: "BASELINE" }[L.counter] || "MIN";
+            if (pa !== "MIN") n.primaryAxisAlignItems = pa;
+            if (ca !== "MIN") n.counterAxisAlignItems = ca;
+            if (L.wrap) { n.layoutWrap = "WRAP"; if (L.counterGap) n.counterAxisSpacing = L.counterGap; }
+            n.resizeWithoutConstraints(Math.max(0.01, d.w), Math.max(0.01, d.h));
             report.autoLayouts++;
           }
           for (const c of d.children || []) await build(c, n, !!L);
-          if (L) for (const c of n.children) if (c.layoutPositioning !== "ABSOLUTE") { try { c.layoutSizingHorizontal = "FIXED"; c.layoutSizingVertical = "FIXED"; } catch { /* text hug */ } }
+          if (L) for (const c of n.children) if (c.type === "TEXT" && c.layoutPositioning !== "ABSOLUTE") { try { c.layoutSizingHorizontal = "FIXED"; c.layoutSizingVertical = "FIXED"; } catch { /* text hug */ } }
         }
         return n;
       };
 
-      const parent = o.parentId ? await node(o.parentId) : figma.currentPage;
       let x = o.position && o.position.x, y = o.position && o.position.y;
       if (x === undefined && !o.parentId) {
         // to the right of everything on the page
         let maxX = 0; for (const c of figma.currentPage.children) maxX = Math.max(maxX, c.x + c.width);
         x = figma.currentPage.children.length ? Math.ceil((maxX + 200) / 8) * 8 : 0; y = 0;
       }
-      const root = await build({ ...tree, x: x || 0, y: y || 0, name: o.name || tree.name }, parent, false);
+      let root;
+      try {
+        root = await build({ ...tree, x: x || 0, y: y || 0, name: o.name || tree.name }, parent, false);
+      } finally {
+        scratch.remove();
+      }
       if (!o.parentId) { figma.currentPage.selection = [root]; figma.viewport.scrollAndZoomIntoView([root]); }
-      return { rootId: root.id, name: root.name, page: figma.currentPage.name, width: Math.round(root.width), height: Math.round(root.height), ...report };
+      let post = undefined;
+      if (o.postCode) {
+        const fn = new AsyncFunction("figma", "root", "extras", o.postCode);
+        post = await fn(figma, root, api);
+      }
+      if (o.removeId) {
+        const old = await figma.getNodeByIdAsync(o.removeId);
+        if (old && old.id !== root.id) old.remove();
+      }
+      const out = { rootId: root.id, name: root.name, page: figma.currentPage.name, width: Math.round(root.width), height: Math.round(root.height), ...report };
+      if (post !== undefined) out.post = post;
+      return out;
     },
   };
+  return api;
 }

@@ -8,6 +8,34 @@ const here = dirname(fileURLToPath(import.meta.url));
 const FILE_URL = /^https:\/\/(www\.)?figma\.com\/(design|file|board|proto)\//;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Workaround for an O(1e6) linear scan in Figma's perf telemetry FinalizationRegistry
+// (`e.operations.indexOf(t)` on Array(1e6)) that freezes the renderer for 10-30s during
+// heavy plugin writes. Matches only that specific callback; disable with FIGMA_PATCH_PERF_REGISTRY=0.
+export const PERF_REGISTRY_GUARD = `(() => {
+  const Orig = window.FinalizationRegistry;
+  if (!Orig || Orig.__fslPatched) return;
+  class PatchedFR extends Orig {
+    constructor(cb) {
+      if (typeof cb === "function" && String(cb).includes(".operations.indexOf(")) {
+        super(() => {});
+        this.__fslNoop = true;
+      } else {
+        super(cb);
+      }
+    }
+    register(target, held, token) {
+      if (this.__fslNoop) return;
+      return super.register(target, held, token);
+    }
+    unregister(token) {
+      if (this.__fslNoop) return false;
+      return super.unregister(token);
+    }
+  }
+  PatchedFR.__fslPatched = true;
+  window.FinalizationRegistry = PatchedFR;
+})();`;
+
 export class Files {
   constructor(slim) {
     this.slim = slim;
@@ -39,7 +67,7 @@ export class Files {
     for (const t of tabs) {
       let info = null;
       try {
-        info = await this.slim.eval(t.id, "(typeof figma === 'object' && figma && figma.root) ? { fileName: figma.root.name, currentPage: figma.currentPage.name } : null", 5000);
+        info = await this.slim.eval(t.id, "(typeof figma === 'object' && figma && figma.root) ? { fileName: figma.root.name, currentPage: figma.currentPage.name } : null", 15000);
       } catch { /* tab busy or crashed */ }
       files.push({ id: t.id.slice(0, 8), tab: t.id, url: t.url, fileName: info ? info.fileName : (t.title || "").replace(/ – Figma$/, ""), currentPage: info ? info.currentPage : null, ready: !!info });
     }
@@ -49,6 +77,8 @@ export class Files {
   /** Resolve `file` (tab id prefix, file name, or a unique part of it) to a tab id. */
   async resolve(file) {
     const want = (file || this.selected || "").trim();
+    // A full tab id needs no listing (which runs JS in every open file). If the tab is gone, eval reports it.
+    if (/^[0-9A-F]{32}$/i.test(want)) return want;
     const files = await this.list();
     if (!files.length) throw new Error("no Figma file is open; use open_file with a figma.com/design URL");
     if (!want) {
@@ -60,6 +90,59 @@ export class Files {
     const part = files.filter((f) => f.fileName && f.fileName.toLowerCase().includes(want.toLowerCase()));
     if (part.length === 1) return part[0].tab;
     throw new Error((part.length ? "ambiguous" : "no open file matches") + " '" + want + "'; open files: " + files.map((f) => f.id + " " + f.fileName).join(", "));
+  }
+
+  async isHeadful() {
+    if (this._headful !== undefined) return this._headful;
+    try {
+      const st = await this.slim.tool("status");
+      this._headful = !!(st && (st.headless === false || (st.browser && !/headless/i.test(st.browser))));
+    } catch {
+      this._headful = false;
+    }
+    return this._headful;
+  }
+
+  async openTab(url) {
+    // Serialize open->addScript->nav so concurrent open_file calls on one slimium mcp daemon
+    // never detach a tab's CDP session before Page.addScriptToEvaluateOnNewDocument runs on nav.
+    const prev = this._openLock || Promise.resolve();
+    let release;
+    this._openLock = new Promise((r) => { release = r; });
+    await prev;
+    try {
+      const headful = await this.isHeadful();
+      const patch = process.env.FIGMA_PATCH_PERF_REGISTRY !== "0";
+      let tab;
+      if (headful) {
+        // Headful Chrome (e.g. WSL2 D3D12 over Xvfb) freezes rAF in background tabs so Figma never
+        // finishes booting window.figma. Giving each file its own Xvfb window keeps every tab visible.
+        const r = await this.slim.tool("slim_cdp", {
+          method: "Target.createTarget",
+          params: { url: patch ? "about:blank" : url, newWindow: true },
+        });
+        tab = r.targetId || (r.result && r.result.targetId);
+        if (!tab) throw new Error("the browser did not report the new window tab");
+        if (!patch) return tab;
+      } else if (!patch) {
+        const opened = await this.slim.tool("open", { url, background: true, wait: "load" });
+        return opened.id || opened.tab || opened.target;
+      } else {
+        const opened = await this.slim.tool("open", { url: "about:blank", background: true });
+        tab = opened.id || opened.tab || opened.target;
+        if (!tab) throw new Error("the browser did not report the new tab");
+      }
+      await this.slim.tool("slim_cdp", { tab, method: "Page.enable", params: {} }).catch(() => {});
+      await this.slim.tool("slim_cdp", {
+        tab,
+        method: "Page.addScriptToEvaluateOnNewDocument",
+        params: { source: PERF_REGISTRY_GUARD },
+      }).catch(() => {});
+      await this.slim.tool("navigate", { tab, url, wait: "load" }, 60000);
+      return tab;
+    } finally {
+      release();
+    }
   }
 
   async install(tab, waitMs = 60000) {

@@ -2,6 +2,7 @@
 import { createInterface } from "node:readline";
 import { Slim } from "./slim.js";
 import { Files } from "./files.js";
+import { CaptureSession } from "./capture-session.js";
 import { TOOLS, validate } from "./tools.js";
 import { PROMPTS } from "./prompts.js";
 import { VERSION } from "./runtime.js";
@@ -11,7 +12,8 @@ const PKG_VERSION = "0.1.0";
 
 export function serve() {
   const slim = new Slim();
-  const ctx = { slim, files: new Files(slim) };
+  const capture = new CaptureSession({ bin: slim.bin, session: slim.session });
+  const ctx = { slim, files: new Files(slim), capture };
   const byName = new Map(TOOLS.map((t) => [t.name, t]));
   const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
   const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
@@ -73,5 +75,5 @@ export function serve() {
         return fail(id, -32601, "method not found: " + method);
     }
   });
-  rl.on("close", () => { slim.close(); process.exit(0); });
+  rl.on("close", () => { capture.close().finally(() => { slim.close(); process.exit(0); }); });
 }

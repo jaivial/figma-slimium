@@ -100,6 +100,9 @@ The server starts the browser itself (scripts/start.sh) when the session is not 
 | `FIGMA_AUTOSTART` | `1` | `0` = never start the browser from the MCP server |
 | `FIGMA_PROFILE` | `~/.cache/figma-fork/profile` | logged-in profile |
 | `FIGMA_CDP_PORT` | `9395` | DevTools port |
+| `FIGMA_PROFILE_LEVEL` | `speed` | slimium memory profile; `balanced` uses less RAM but slows large files (and is the one to set with a slimium that has no `speed`) |
+| `FIGMA_GPU` | `swiftshader` | `swiftshader` (default, reliable `window.figma` with `chrome-headless-shell`); `d3d12` opts into WSL2 D3D12 hardware GPU over invisible `Xvfb` (`google-chrome --headful`, useful for WebGL/proto rendering) |
+| `FIGMA_PATCH_PERF_REGISTRY` | `1` | `1` skips Figma's O(10⁶) `operations.indexOf` telemetry `FinalizationRegistry` callback on newly opened Figma tabs (`0` disables) |
 | `FIGMA_TO_CODE_JS` | `~/.cache/figma-slimium/figmatocode.js` | FigmaToCode bundle |
 | `SLIMIUM` | `slimium` | slimium binary |
 

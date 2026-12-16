@@ -353,6 +353,35 @@ Rebuild a rendered web page or component in Figma (code → design). Renders the
 | `waitMs` |  | Extra settle time after load for fonts/animations (default 1000) |
 | `verify` |  | Diff the new frame against the source render (default true) |
 | `outputDir` |  | Optional relative directory for source.png / figma.png / diff.png of the verification (must not exist) |
+| `beforeCapture` |  | Optional JS snippet evaluated in the source page right before DOM capture |
+| `skipSvgMarkup` |  | Optional regex matched against SVG data-name to omit XML markup while keeping computed color |
+| `reuseTab` |  | Reuse a single background capture tab across calls (default true) |
+| `reuseDocument` |  | Swap document.body in place when consecutive local HTML files share an identical <head> (default true) |
+| `captureOnly` |  | Return the captured DOM IR without building in Figma (default false) |
+| `postCode` |  | Optional async JS function body (figma, root, extras) run inside Figma in the same call after building |
+| `removeId` |  | Optional existing node ID to remove inside Figma in the same call after building |
+| `refreshTokens` |  | Force refresh of cached local variables and text styles before building (default false) |
+
+## code_to_figma_batch (new)
+
+Pipelined batch code_to_figma: captures the next batch of screens in a reusable capture tab while Figma builds the current batch, avoiding per-frame open/close and round-trip overhead. Supports optional postCode (runs per built frame) or buildCode (custom Figma batch builder receiving (figma, items, extras)).
+
+| argument | | description |
+| --- | --- | --- |
+| `file` |  | Optional target Figma file: tab id (from list_files, e.g. '3A9F01C2') or file name / unique part of it. Default: the file chosen with select_file, else the only open file. |
+| `items` | required | Array of {url?\|html?\|htmlFile?, selector?, width?, height?, name?, parentId?, position?, removeId?, meta?, autoLayout?, useTokens?, maxNodes?, waitMs?, beforeCapture?, skipSvgMarkup?, reuseDocument?} |
+| `batchSize` |  | Frames sent per Figma call (default 4) |
+| `selector` |  | Default CSS selector |
+| `autoLayout` |  | Default autoLayout ('auto' or 'off') (auto, off) |
+| `useTokens` |  | Default useTokens (default true) |
+| `maxNodes` |  | Default maxNodes (default 1500) |
+| `waitMs` |  | Default waitMs (default 0) |
+| `beforeCapture` |  | Default JS snippet evaluated in the source page before capture |
+| `skipSvgMarkup` |  | Default regex on SVG data-name to omit XML markup |
+| `reuseDocument` |  | Swap document.body in place for identical local HTML <head> (default true) |
+| `postCode` |  | Optional async JS body (figma, root, item, extras) run per built frame |
+| `buildCode` |  | Optional custom async JS body (figma, items, extras) that builds a whole batch in Figma |
+| `refreshTokens` |  | Refresh cached local variables/styles on the first batch (default false) |
 
 ## set_text
 
@@ -504,6 +533,7 @@ Run JavaScript against the Figma Plugin API in the open file and return its resu
 | `code` | required | Async function body |
 | `rollback` |  | On error, delete every node the run created (best effort) |
 | `timeout_ms` |  | Per-call timeout in ms (default 30000, max 300000) |
+| `trackChanges` |  | Track created/removed nodes on the current page (default true; set false to skip the full-page scan on large files) |
 
 ## validate_layout
 
