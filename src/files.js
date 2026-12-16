@@ -92,6 +92,17 @@ export class Files {
     throw new Error((part.length ? "ambiguous" : "no open file matches") + " '" + want + "'; open files: " + files.map((f) => f.id + " " + f.fileName).join(", "));
   }
 
+  async isHeadful() {
+    if (this._headful !== undefined) return this._headful;
+    try {
+      const st = await this.slim.tool("status");
+      this._headful = !!(st && (st.headless === false || (st.browser && !/headless/i.test(st.browser))));
+    } catch {
+      this._headful = false;
+    }
+    return this._headful;
+  }
+
   async openTab(url) {
     // Serialize open->addScript->nav so concurrent open_file calls on one slimium mcp daemon
     // never detach a tab's CDP session before Page.addScriptToEvaluateOnNewDocument runs on nav.
@@ -100,18 +111,34 @@ export class Files {
     this._openLock = new Promise((r) => { release = r; });
     await prev;
     try {
-      if (process.env.FIGMA_PATCH_PERF_REGISTRY === "0") {
+      const headful = await this.isHeadful();
+      const patch = process.env.FIGMA_PATCH_PERF_REGISTRY !== "0";
+      let tab;
+      if (headful) {
+        // Headful Chrome (e.g. WSL2 D3D12 over Xvfb) freezes rAF in background tabs so Figma never
+        // finishes booting window.figma. Giving each file its own Xvfb window keeps every tab visible.
+        const r = await this.slim.tool("slim_cdp", {
+          method: "Target.createTarget",
+          params: { url: patch ? "about:blank" : url, newWindow: true },
+        });
+        tab = r.targetId || (r.result && r.result.targetId);
+        if (!tab) throw new Error("the browser did not report the new window tab");
+        if (!patch) return tab;
+      } else if (!patch) {
         const opened = await this.slim.tool("open", { url, background: true, wait: "load" });
         return opened.id || opened.tab || opened.target;
+      } else {
+        const opened = await this.slim.tool("open", { url: "about:blank", background: true });
+        tab = opened.id || opened.tab || opened.target;
+        if (!tab) throw new Error("the browser did not report the new tab");
       }
-      const opened = await this.slim.tool("open", { url: "about:blank", background: true });
-      const tab = opened.id || opened.tab || opened.target;
-      if (!tab) throw new Error("the browser did not report the new tab");
-      await this.slim.tool("slim_cli", { argv: ["--tab", tab, "cdp", "Page.enable"] }).catch(() => {});
-      await this.slim.tool("slim_cli", {
-        argv: ["--tab", tab, "cdp", "Page.addScriptToEvaluateOnNewDocument", JSON.stringify({ source: PERF_REGISTRY_GUARD })],
+      await this.slim.tool("slim_cdp", { tab, method: "Page.enable", params: {} }).catch(() => {});
+      await this.slim.tool("slim_cdp", {
+        tab,
+        method: "Page.addScriptToEvaluateOnNewDocument",
+        params: { source: PERF_REGISTRY_GUARD },
       }).catch(() => {});
-      await this.slim.tool("slim_cli", { argv: ["--tab", tab, "nav", url, "--wait", "load"] });
+      await this.slim.tool("navigate", { tab, url, wait: "load" }, 60000);
       return tab;
     } finally {
       release();
