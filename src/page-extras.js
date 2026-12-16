@@ -574,7 +574,7 @@ export function pageExtras(figma) {
         par.appendChild(n);
         report.created++;
         if (parentAuto && d.abs) n.layoutPositioning = "ABSOLUTE";
-        if (!parentAuto || d.abs) { if (d.x) n.x = d.x; if (d.y) n.y = d.y; }
+        if (!parentAuto || d.abs) { if (d.x || d.abs) n.x = d.x || 0; if (d.y || d.abs) n.y = d.y || 0; }
         if (d.k === "frame") {
           const L = d.layout;
           if (L) {

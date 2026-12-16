@@ -216,7 +216,7 @@ export async function capturePage(opts) {
     const gapCss = px(dir === "h" ? cs.columnGap : cs.rowGap);
     const pos = (k) => (dir === "h" ? k.x : k.y), size = (k) => (dir === "h" ? k.w : k.h);
     const gaps = inflow.slice(1).map((k, i) => pos(k) - (pos(inflow[i]) + size(inflow[i])));
-    const main = { "flex-start": "start", start: "start", normal: "start", left: "start", "flex-end": "end", end: "end", right: "end", center: "center", "space-between": "space-between" }[cs.justifyContent];
+    const main = { "flex-start": "start", "flow-start": "start", start: "start", normal: "start", left: "start", "flex-end": "end", "flow-end": "end", end: "end", right: "end", center: "center", "space-between": "space-between" }[cs.justifyContent];
     if (!main) return null;
     const wrap = cs.flexWrap === "wrap";
     const tol = 1.5;
@@ -226,7 +226,7 @@ export async function capturePage(opts) {
     }
     // margins break the model (Figma has none)
     for (const k of inflow) if (k._margin > tol) return null;
-    const counter = { "flex-start": "start", start: "start", "flex-end": "end", end: "end", center: "center", baseline: "baseline", stretch: "start", normal: "start" }[cs.alignItems] || "start";
+    const counter = { "flex-start": "start", "flow-start": "start", start: "start", "flex-end": "end", "flow-end": "end", end: "end", center: "center", baseline: "baseline", stretch: "start", normal: "start" }[cs.alignItems] || "start";
     return { dir, gap: main === "space-between" ? 0 : r1(gapCss), pad: pad.map(r1), main, counter, wrap, counterGap: wrap ? r1(px(dir === "h" ? cs.rowGap : cs.columnGap)) : 0 };
   };
 
