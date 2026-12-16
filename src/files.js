@@ -93,19 +93,29 @@ export class Files {
   }
 
   async openTab(url) {
-    if (process.env.FIGMA_PATCH_PERF_REGISTRY === "0") {
-      const opened = await this.slim.tool("open", { url, background: true, wait: "load" });
-      return opened.id || opened.tab || opened.target;
+    // Serialize open->addScript->nav so concurrent open_file calls on one slimium mcp daemon
+    // never detach a tab's CDP session before Page.addScriptToEvaluateOnNewDocument runs on nav.
+    const prev = this._openLock || Promise.resolve();
+    let release;
+    this._openLock = new Promise((r) => { release = r; });
+    await prev;
+    try {
+      if (process.env.FIGMA_PATCH_PERF_REGISTRY === "0") {
+        const opened = await this.slim.tool("open", { url, background: true, wait: "load" });
+        return opened.id || opened.tab || opened.target;
+      }
+      const opened = await this.slim.tool("open", { url: "about:blank", background: true });
+      const tab = opened.id || opened.tab || opened.target;
+      if (!tab) throw new Error("the browser did not report the new tab");
+      await this.slim.tool("slim_cli", { argv: ["--tab", tab, "cdp", "Page.enable"] }).catch(() => {});
+      await this.slim.tool("slim_cli", {
+        argv: ["--tab", tab, "cdp", "Page.addScriptToEvaluateOnNewDocument", JSON.stringify({ source: PERF_REGISTRY_GUARD })],
+      }).catch(() => {});
+      await this.slim.tool("slim_cli", { argv: ["--tab", tab, "nav", url, "--wait", "load"] });
+      return tab;
+    } finally {
+      release();
     }
-    const opened = await this.slim.tool("open", { url: "about:blank", background: true });
-    const tab = opened.id || opened.tab || opened.target;
-    if (!tab) throw new Error("the browser did not report the new tab");
-    await this.slim.tool("slim_cli", { argv: ["--tab", tab, "cdp", "Page.enable"] }).catch(() => {});
-    await this.slim.tool("slim_cli", {
-      argv: ["--tab", tab, "cdp", "Page.addScriptToEvaluateOnNewDocument", JSON.stringify({ source: PERF_REGISTRY_GUARD })],
-    }).catch(() => {});
-    await this.slim.tool("slim_cli", { argv: ["--tab", tab, "nav", url, "--wait", "load"] });
-    return tab;
   }
 
   async install(tab, waitMs = 60000) {
