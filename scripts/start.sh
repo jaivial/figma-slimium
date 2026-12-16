@@ -6,7 +6,7 @@
 #   FIGMA_SESSION   slimium session                        (default figma-fork)
 #   FIGMA_CDP_PORT  DevTools port                          (default 9395)
 #   FIGMA_PROFILE_LEVEL  slimium memory profile              (default speed; needs slimium with that profile)
-#   FIGMA_GPU       auto | d3d12 | swiftshader               (default auto: uses WSL2 D3D12 GPU over Xvfb when /dev/dxg + google-chrome + Xvfb exist)
+#   FIGMA_GPU       swiftshader | d3d12                       (default swiftshader: chrome-headless-shell exposes window.figma reliably; d3d12 is opt-in WSL2 headful GPU over Xvfb)
 #   FIGMA_XVFB_DISPLAY   virtual X11 display for d3d12 mode  (default :99)
 #   FIGMA_FILE_URL  optional file to open at start
 #
@@ -19,22 +19,21 @@ ENGINE_ARGS=()
 [ -n "${FIGMA_ENGINE:-}" ] && ENGINE_ARGS=(--engine "$FIGMA_ENGINE")
 PROFILE="${FIGMA_PROFILE:-$HOME/.cache/figma-fork/profile}"
 CDP="${FIGMA_CDP_PORT:-9395}"
-GPU_MODE="${FIGMA_GPU:-auto}"
+GPU_MODE="${FIGMA_GPU:-swiftshader}"
 UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
 s() { env -u SLIM_AGENT "$SL" --session "$SESSION" "$@"; }
 if ! s status >/dev/null 2>&1; then
   USE_D3D12=0
   if [ "$GPU_MODE" = "d3d12" ]; then
     USE_D3D12=1
-  elif [ "$GPU_MODE" = "auto" ] && [ -e /dev/dxg ] && [ -d /usr/lib/wsl/lib ] && command -v Xvfb >/dev/null 2>&1 && ( [ -n "${FIGMA_ENGINE:-}" ] || command -v google-chrome >/dev/null 2>&1 ); then
-    USE_D3D12=1
   fi
   if [ "$USE_D3D12" = "1" ]; then
     XDISP="${FIGMA_XVFB_DISPLAY:-:99}"
     XNUM="${XDISP#:}"
-    if [ ! -S "/tmp/.X11-unix/X${XNUM}" ]; then
-      nohup Xvfb "$XDISP" -screen 0 1600x1000x24 +extension GLX +render -noreset >/tmp/figma-xvfb-"${XNUM}".log 2>&1 &
-      for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "/tmp/.X11-unix/X${XNUM}" ] && break; sleep 0.1; done
+    if ! pgrep -f "Xvfb ${XDISP}( |$)" >/dev/null 2>&1; then
+      rm -f "/tmp/.X11-unix/X${XNUM}" "/tmp/.X${XNUM}-lock"
+      setsid -f Xvfb "$XDISP" -screen 0 1600x1000x24 +extension GLX +render -noreset </dev/null >/tmp/figma-xvfb-"${XNUM}".log 2>&1
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "/tmp/.X11-unix/X${XNUM}" ] && break; sleep 0.1; done
     fi
     if [ ${#ENGINE_ARGS[@]} -eq 0 ] && command -v google-chrome >/dev/null 2>&1; then
       ENGINE_ARGS=(--engine "$(command -v google-chrome)")
