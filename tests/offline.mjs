@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { TOOLS } from "../src/tools.js";
 import { installScript, callScript, VERSION } from "../src/runtime.js";
-import { PERF_REGISTRY_GUARD } from "../src/files.js";
+import { Files, PERF_REGISTRY_GUARD } from "../src/files.js";
 
 let n = 0; const ok = (m) => { n++; console.log("ok", n, m); };
 const names = TOOLS.map((t) => t.name);
@@ -24,6 +24,43 @@ ok("call scripts parse");
 assert.ok(names.includes("code_to_figma_batch"), "code_to_figma_batch tool registered");
 assert.ok("trackChanges" in TOOLS.find((t) => t.name === "execute_code").props, "execute_code.trackChanges registered");
 ok("batch and fast-eval tools present");
+
+// A full Chrome binary also reports Chrome/... in headless mode. Recheck on session changes.
+let headless = true;
+const opened = [];
+const files = new Files({ async tool(name, args) {
+  if (name === "status") return { headless, browser: "Chrome/156" };
+  if (name === "open") { opened.push("tab"); return { id: "tab" }; }
+  if (args.method === "Target.createTarget") {
+    assert.equal(args.params.newWindow, true);
+    opened.push("window");
+    return { targetId: "window" };
+  }
+  if (name === "navigate") opened.push("navigate " + args.tab);
+  return {};
+} });
+await files.openTab("about:blank");
+headless = false;
+await Promise.all([files.openTab("about:blank"), files.openTab("about:blank")]);
+const expected = ["tab", "window", "window"];
+assert.deepEqual(opened, process.env.FIGMA_PATCH_PERF_REGISTRY === "0" ? expected
+  : expected.flatMap(id => [id, "navigate " + id]));
+ok("session mode selects tabs or separate windows and serializes navigation");
+
+let built = false;
+const batch = TOOLS.find(t => t.name === "code_to_figma_batch");
+await assert.rejects(batch.run({ items: [{}, { html: "bad" }], batchSize: 1 }, {
+  files: {
+    resolve: async () => "tab",
+    extra: async () => { await new Promise(resolve => setImmediate(resolve)); built = true; },
+  },
+  capture: { capture: async ({ html }) => {
+    if (html === "bad") throw new Error("capture failed");
+    return { cap: {} };
+  } },
+}), /capture failed/);
+assert.equal(built, true);
+ok("a failed parallel capture waits for the current write and reports the error");
 
 const p = spawn(new URL("../bin/figma-slimium", import.meta.url).pathname, [], { stdio: ["pipe", "pipe", "inherit"] });
 const replies = new Map(); let buf = "";

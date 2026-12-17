@@ -609,15 +609,21 @@ export const TOOLS = [
       };
 
       const results = [];
-      let nextCapture = chunks.length ? captureChunk(chunks[0]) : null;
+      let captured = chunks.length ? await captureChunk(chunks[0]) : [];
       for (let ci = 0; ci < chunks.length; ci++) {
-        const captured = await nextCapture;
-        nextCapture = ci + 1 < chunks.length ? captureChunk(chunks[ci + 1]) : null;
         if (ci === 0 && a.refreshTokens && captured.length) captured[0].options.refreshTokens = true;
-        const batchOut = await ctx.files.extra(figTab, "buildFromDomBatch", [captured, {
-          postCode: a.postCode || null,
-          buildCode: a.buildCode || null,
-        }], 300000);
+        // Observe both failures immediately and finish any in-flight writes before returning.
+        const [build, next] = await Promise.allSettled([
+          ctx.files.extra(figTab, "buildFromDomBatch", [captured, {
+            postCode: a.postCode || null,
+            buildCode: a.buildCode || null,
+          }], 300000),
+          ci + 1 < chunks.length ? captureChunk(chunks[ci + 1]) : [],
+        ]);
+        if (build.status === "rejected") throw build.reason;
+        if (next.status === "rejected") throw next.reason;
+        captured = next.value;
+        const batchOut = build.value;
         if (Array.isArray(batchOut)) results.push(...batchOut);
         else results.push(batchOut);
       }

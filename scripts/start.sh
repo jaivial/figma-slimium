@@ -32,12 +32,18 @@ if ! s status >/dev/null 2>&1; then
   fi
   if [ "$USE_D3D12" = "1" ]; then
     XDISP="${FIGMA_XVFB_DISPLAY:-:99}"
+    [[ "$XDISP" =~ ^:[0-9]+$ ]] || { echo "Invalid FIGMA_XVFB_DISPLAY (expected :N)" >&2; exit 1; }
     XNUM="${XDISP#:}"
-    if ! pgrep -f "Xvfb ${XDISP}( |$)" >/dev/null 2>&1; then
-      rm -f "/tmp/.X11-unix/X${XNUM}" "/tmp/.X${XNUM}-lock"
+    socket="/tmp/.X11-unix/X${XNUM}"
+    if ! pgrep -u "$(id -u)" -f "^([^ ]*/)?Xvfb ${XDISP}( |$)" >/dev/null 2>&1; then
+      if [ -e "$socket" ] || [ -e "/tmp/.X${XNUM}-lock" ]; then
+        echo "Display $XDISP is occupied. Choose another FIGMA_XVFB_DISPLAY." >&2
+        exit 1
+      fi
       setsid -f Xvfb "$XDISP" -screen 0 1600x1000x24 +extension GLX +render -noreset </dev/null >/tmp/figma-xvfb-"${XNUM}".log 2>&1
-      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "/tmp/.X11-unix/X${XNUM}" ] && break; sleep 0.1; done
     fi
+    for _ in {1..20}; do [ -S "$socket" ] && break; sleep 0.1; done
+    [ -S "$socket" ] || { echo "Xvfb did not start on $XDISP" >&2; exit 1; }
     if [ ${#ENGINE_ARGS[@]} -eq 0 ] && command -v google-chrome >/dev/null 2>&1; then
       ENGINE_ARGS=(--engine "$(command -v google-chrome)")
     fi

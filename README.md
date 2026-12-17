@@ -74,9 +74,14 @@ to Figma's own export; a simple card came out at 1.79 % mismatch through `visual
 ## Setup
 
 Requirements: Node ≥ 18, `slimium` ≥ 0.3.2 (with jaivial/slimium#8) and a browser profile logged in to
-figma.com. The browser runs on slimium's own engine (headless-shell 156 and Chromium 158 both load
-figma.com, expose `window.figma` and render the canvas with WebGL through SwiftShader); `FIGMA_ENGINE`
-overrides it with another Chromium binary.
+figma.com. The default profile requires [slimium#11](https://github.com/jaivial/slimium/pull/11).
+Set `FIGMA_PROFILE_LEVEL=balanced` with older builds.
+
+On WSL2, `auto` selects D3D12 when `/dev/dxg`, `Xvfb` and `google-chrome` are available.
+Chrome runs on a virtual display with one window per file so background tabs can finish loading
+`window.figma`. This mode disables Chrome’s GPU sandbox. Elsewhere, `auto` uses SwiftShader
+with slimium’s headless engine. Selection happens at startup only. If hardware startup fails,
+set `FIGMA_GPU=swiftshader` before starting a new session.
 
 ```sh
 export FIGMA_PROFILE=$HOME/.cache/figma-fork/profile   # logged in to figma.com
@@ -96,12 +101,14 @@ The server starts the browser itself (scripts/start.sh) when the session is not 
 | env | default | |
 | --- | --- | --- |
 | `FIGMA_SESSION` | `figma-fork` | slimium session of the Figma browser |
-| `FIGMA_ENGINE` | slimium's engine | optional engine binary override |
+| `FIGMA_ENGINE` | mode-dependent | override the engine (use a headful Chrome binary for D3D12) |
 | `FIGMA_AUTOSTART` | `1` | `0` = never start the browser from the MCP server |
 | `FIGMA_PROFILE` | `~/.cache/figma-fork/profile` | logged-in profile |
 | `FIGMA_CDP_PORT` | `9395` | DevTools port |
 | `FIGMA_PROFILE_LEVEL` | `speed` | slimium memory profile; `balanced` uses less RAM but slows large files (and is the one to set with a slimium that has no `speed`) |
-| `FIGMA_GPU` | `swiftshader` | `swiftshader` (default, reliable `window.figma` with `chrome-headless-shell`); `d3d12` opts into WSL2 D3D12 hardware GPU over invisible `Xvfb` (`google-chrome --headful`, useful for WebGL/proto rendering) |
+| `FIGMA_GPU` | `auto` | `auto`, `swiftshader` or `d3d12` |
+| `FIGMA_XVFB_DISPLAY` | `:99` | virtual display for D3D12, in `:N` format |
+| `FIGMA_GPU_ADAPTER` | `NVIDIA` | Mesa D3D12 adapter name preference |
 | `FIGMA_PATCH_PERF_REGISTRY` | `1` | `1` skips Figma's O(10⁶) `operations.indexOf` telemetry `FinalizationRegistry` callback on newly opened Figma tabs (`0` disables) |
 | `FIGMA_TO_CODE_JS` | `~/.cache/figma-slimium/figmatocode.js` | FigmaToCode bundle |
 | `SLIMIUM` | `slimium` | slimium binary |

@@ -43,20 +43,23 @@ export class Files {
     this.startedBrowser = false;
   }
 
-  async tabs() {
-    let out;
+  async sessionTool(name) {
     try {
-      out = await this.slim.tool("tabs");
+      return await this.slim.tool(name);
     } catch (e) {
       if (!this.startedBrowser && /not running|no session|unknown session|connect/i.test(e.message) && process.env.FIGMA_AUTOSTART !== "0") {
         this.startedBrowser = true;
         const r = spawnSync(join(here, "..", "scripts", "start.sh"), { stdio: "ignore", timeout: 120000, env: { ...process.env, SLIMIUM: this.slim.bin } });
         if (r.status !== 0) throw new Error("the Figma browser is not running and scripts/start.sh failed (exit " + r.status + ")");
-        out = await this.slim.tool("tabs");
+        return await this.slim.tool(name);
       } else {
         throw new Error(e.message + " — start the Figma browser first (scripts/start.sh; auto-start is off with FIGMA_AUTOSTART=0)");
       }
     }
+  }
+
+  async tabs() {
+    const out = await this.sessionTool("tabs");
     return (out.tabs || []).filter((t) => FILE_URL.test(t.url || ""));
   }
 
@@ -93,14 +96,9 @@ export class Files {
   }
 
   async isHeadful() {
-    if (this._headful !== undefined) return this._headful;
-    try {
-      const st = await this.slim.tool("status");
-      this._headful = !!(st && (st.headless === false || (st.browser && !/headless/i.test(st.browser))));
-    } catch {
-      this._headful = false;
-    }
-    return this._headful;
+    const st = await this.sessionTool("status");
+    // Older slimium versions only report the browser product.
+    return typeof st.headless === "boolean" ? !st.headless : !!st.browser && !/headless/i.test(st.browser);
   }
 
   async openTab(url) {
